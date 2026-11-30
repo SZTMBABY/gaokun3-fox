@@ -227,7 +227,7 @@ fi
 # ── --deploy ──────────────────────────────────────────────────────────────
 IMG=$IMG_DIR/$IMG_NAME
 SIDECAR=$IMG_DIR/$SIDECAR_NAME
-[ -f "$IMG" ] || die "没有 $IMG —— 按 README「下载成品」一节取回来放到 ramdisk/"
+[ -f "$IMG" ] || die "没有 $IMG —— 按 README「先取成品」一节从 Releases 取回来放到 ramdisk/"
 [ -f "$SIDECAR" ] || die "没有 $SIDECAR（校验用）"
 
 step "校验成品"
@@ -341,6 +341,7 @@ nn=$(grep -c . "$LOCAL_CONF")
 [ "$ni" = 1 ] || die "生成出来的条目 initrd 没指向 $IMG_NAME"
 [ "$no" = 1 ] || die "生成出来的条目丢了 options 行"
 [ "$ns" = "$nn" ] || die "生成条目时行数变了（$ns → $nn），有行被吞或重复"
+say "派生完成，四项核对通过（$nn 行）"
 
 if do_write; then
     "$ADB" -s "$SER" push "$LOCAL_CONF" "$TMP_DIR/new.conf" >/dev/null 2>&1 || die "推送条目失败"

@@ -33,6 +33,19 @@ Windows 上双击 `deploy.cmd` 就行。装完之后，下次开机仍然进安�
 - Android SDK 的 `platform-tools`（提供 `adb`）。没有的话装一个，或设 `ANDROID_SDK_ROOT`
 - 设备已 root（本机是 KernelSU，`adb shell` 默认就是 root）
 
+### 先取成品
+
+ramdisk 有 23.6 MiB，没有放进 git（每次 clone 都拉一遍不值）。第一次用要先下载：
+
+1. 打开 [Releases](https://github.com/SZTMBABY/gaokun3-fox/releases)，下载 `orangefox-gaokun3.ramdisk.img` 和
+   `orangefox-gaokun3.ramdisk.img.sha256` 这两个文件
+2. 放进本仓库的 `ramdisk/` 目录，文件名保持原样
+
+检测是否就位：`deploy.cmd --status` 不需要这两个文件，`deploy.cmd --dry-run` 会顺手校验 sha256，
+校验不过就不往下走。
+
+细节见 [`ramdisk/README.md`](ramdisk/README.md)。
+
 ### 装
 
 ```

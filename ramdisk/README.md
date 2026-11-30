@@ -10,7 +10,7 @@ orangefox-gaokun3.ramdisk.img.sha256  校验用
 ## 为什么不让 git 管它
 
 仓库里多一个 23.6 MiB 的二进制，每次 clone 都要拉一遍，而它只在「要装的时候」
-有用。所以成品放在 [Releases](../../releases) 里，需要时下载放到这个目录。
+有用。所以成品放在 [Releases](https://github.com/SZTMBABY/gaokun3-fox/releases) 里，需要时下载放到这个目录。
 
 ## 取回来
 
