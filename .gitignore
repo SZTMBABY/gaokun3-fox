@@ -1,0 +1,11 @@
+# 成品二进制不入库：23.6 MiB 的东西只在要装的时候有用，放 Releases。
+# 目录里保留 README.md 说明怎么取回来。
+ramdisk/*.img
+ramdisk/*.img.sha256
+!ramdisk/README.md
+
+# 本地跑脚本时留下的临时文件
+_st.log
+_dry.log
+*.tmp
+*.bak
