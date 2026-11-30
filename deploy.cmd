@@ -70,6 +70,6 @@ if not "%RC%"=="0" (
 )
 rem 双击运行时窗口会立刻关掉，看不到输出；pause 让人有机会读完。
 rem 从命令行带参数调用时也 pause 有点烦，但只在交互式控制台才等。
-echo %CMDCMDLINE% | find /i "%~nx0" >nul && pause
+echo %CMDCMDLINE% | findstr /i /c:"%~nx0" >nul && pause
 
 exit /b %RC%

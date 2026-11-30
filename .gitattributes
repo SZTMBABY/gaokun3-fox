@@ -1,0 +1,10 @@
+# cmd.exe 按 CRLF 解析批处理。纯 LF 的 .cmd 会被整份拆错行，
+# 表现为一堆 "'xxx' is not recognized as an internal or external command"。
+*.cmd text eol=crlf
+
+# bash 脚本固定 LF：CRLF 会让 shebang 变成 "bash\r"，在 Linux 上直接跑不起来。
+*.sh text eol=lf
+
+*.md text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
