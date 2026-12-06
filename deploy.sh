@@ -209,8 +209,8 @@ bytes() { S "wc -c < '$1' 2>/dev/null" | tr -d ' '; }
 
 # 本地成品是否就位。--status / --remove 不要求它们存在。
 check_local() {
-    [ -f "$RAMDISK_LOCAL" ] || die "没有 $RAMDISK_LOCAL —— 按 README「先取成品」一节从 Releases 取回来放进 ramdisk/"
-    [ -f "$GK3_LOCAL" ] || die "没有 $GK3_LOCAL —— 这个文件本该随仓库一起，检查 clone 是否完整"
+    [ -f "$RAMDISK_LOCAL" ] || die "没有 $(win "$RAMDISK_LOCAL") —— 按 README「先取成品」一节从 Releases 取回来放进 ramdisk/"
+    [ -f "$GK3_LOCAL" ] || die "没有 $(win "$GK3_LOCAL") —— 这个文件本该随仓库一起，检查 clone 是否完整"
     [ -n "$GK3_VER" ] || die "$GK3_VER_FILE 是空的（里面应是 gk3boot 版本号，如 0.3.0）"
 }
 
