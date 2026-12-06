@@ -206,12 +206,14 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 - 做了一次**同版本 OTA**（`_a` → `_b`），fox 条目与 ramdisk 一个字节都没改，槽位自动跟到 `_b`，
   四个动态分区全部挂载成功、`bad geometry` 计数 0
 - 反向再验一次（`_b` → `_a`）结果一致
+- 部署脚本 `--deploy` / `--status` / `--remove` 在真机上往返跑过一遍：`--remove` 删掉条目与 ramdisk
+  （ESP 剩 130 MiB），`--deploy` 重铺后 ramdisk 与条目的 sha256 与写入前逐字节相同，
+  ESP 剩余回到同一个值（109452 KiB）；重复跑 `--deploy` 会判定「已是最新」而跳过整块写入
 
 **未验证（如实列出）**
 
-- 本脚本的 `--deploy` 完整写入流程（会写 ESP）还没有在真机上跑过一遍；上面的结论来自同样内容的手工部署
 - `--boot` / `--unboot` 还没有在真机上跑过
-- `fox/gk3boot.efi` 这条路径（自己那份 gk3boot）还没有实测过；本机用的是 ROM 装的那份
+- `fox/gk3boot.efi` 这条路径（自己那份 gk3boot）还没有实测过；本机走的是复用 ROM 装的那份
 - recovery 里的 ADB 没有枚举成功，原因未定位
 - 在 OrangeFox 里刷 A/B OTA 包不可用（`update_engine` 起不来，属 HIDL/AIDL 代际不匹配，
   与槽位无关）；需要刷包时走系统自带的 AOSP recovery
