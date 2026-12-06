@@ -213,7 +213,9 @@ umount_esp() { S "mountpoint -q $ESP_DIR && umount $ESP_DIR; rmdir $ESP_DIR 2>/d
 umount_efivars() { S "mountpoint -q $EFI_DIR && umount $EFI_DIR" >/dev/null 2>&1; }
 # 退出时两个挂载点都收干净：efivarfs 不收的话，最后那句 rm -rf $TMP_DIR 会因为它
 # 还挂着而删不净，留下一个空目录加一个挂载点。
-cleanup() { umount_esp; umount_efivars; }
+# 退出时收干净：两个挂载点先卸，再删临时目录 —— 否则挂载点还在时 rm -rf 删不掉，
+# 会在 /data 上留下一个空目录加一个挂载点。
+cleanup() { umount_esp; umount_efivars; S "rm -rf $TMP_DIR" >/dev/null 2>&1; }
 trap cleanup EXIT
 need_mounted() {   # $1 = ro|rw
     local r; r=$(mount_esp "${1:-ro}")
@@ -474,6 +476,15 @@ if [ "$ACTION" = --remove ]; then
     step "复核"
     S "n=0; [ -f $ESP_DIR/$ENTRY_ESP ] && n=1; echo \"  条目还在吗：\$n（0 = 已删）\"
        df -k $ESP_DIR | tail -1 | awk '{printf \"  剩 %d MiB\\n\", \$4/1024}'"
+    # 条目已经删了，但 OneShot 可能还指着它：那样下次开机 systemd-boot 会静默回落到 default，
+    # 变量一直挂着没人清。这里顺手处理掉。
+    S "mkdir -p $EFI_DIR; mountpoint -q $EFI_DIR || mount -t efivarfs none $EFI_DIR 2>/dev/null
+       cur=\$(dd if=$EFI_DIR/$VAR bs=1 skip=4 2>/dev/null | tr -d '\\0')
+       if [ \"\$cur\" = \"$ENTRY_ID.conf\" ]; then
+         chattr -i $EFI_DIR/$VAR 2>/dev/null
+         rm -f $EFI_DIR/$VAR
+         echo \"  已清掉指向本仓库条目的 LoaderEntryOneShot\"
+       fi"
     echo "✓ 已卸载（loader.conf、Android 条目、EFI/gk3boot/ 里的引导器都没动）"
     exit 0
 fi
@@ -630,6 +641,7 @@ if do_write; then
          [ -f \$f ] && ls -l \$f | awk '{printf \"  %s  %s 字节\\n\", \$NF, \$5}'
        done; true"
     say "ESP 剩余 $(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'") KiB"
+    umount_efivars
     S "rm -rf $TMP_DIR" >/dev/null 2>&1
 fi
 

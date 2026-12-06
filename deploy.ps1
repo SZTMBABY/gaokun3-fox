@@ -218,7 +218,7 @@ function Need-Mounted([string]$mode = 'ro') {
 }
 
 # 退出时把两个挂载点都收干净（Die 里调用，正常路径自己也会卸）
-function Cleanup { try { Umount-Esp; Umount-Efivars } catch { } }
+function Cleanup { try { Umount-Esp; Umount-Efivars; Sh "rm -rf $TmpDir" | Out-Null } catch { } }
 
 # ── 哈希与工具 ────────────────────────────────────────────────────────────
 function Sha-Dev([string]$path) { return (Sh "sha256sum '$path' 2>/dev/null | cut -d' ' -f1").Trim() }
@@ -495,6 +495,16 @@ sync; true
 n=0; [ -f $EspDir/$EntryEsp ] && n=1; echo "  条目还在吗：`$n（0 = 已删）"
 df -k $EspDir | tail -1 | awk '{printf "  剩 %d MiB\n", `$4/1024}'
 "@ | Write-Host
+    # 条目已经删了，但 OneShot 可能还指着它：那样下次开机 systemd-boot 会静默回落到 default
+    Sh @"
+mkdir -p $EfiDir; mountpoint -q $EfiDir || mount -t efivarfs none $EfiDir 2>/dev/null
+cur=`$(dd if=$EfiDir/$Var bs=1 skip=4 2>/dev/null | tr -d '\0')
+if [ "`$cur" = "$EntryId.conf" ]; then
+  chattr -i $EfiDir/$Var 2>/dev/null
+  rm -f $EfiDir/$Var
+  echo "  已清掉指向本仓库条目的 LoaderEntryOneShot"
+fi
+"@ | Write-Host
     Write-Host '✓ 已卸载（loader.conf、Android 条目、EFI/gk3boot/ 里的引导器都没动）'
     Cleanup; exit 0
 }
@@ -640,6 +650,7 @@ done; true
     $left = ShTrim "df -k $EspDir | tail -1"
     $p3 = ($left -split '\s+') | Where-Object { $_ -ne '' }
     if ($p3.Count -ge 4) { Say "ESP 剩余 $($p3[3]) KiB" }
+    Umount-Efivars
     Sh "rm -rf $TmpDir" | Out-Null
 }
 
