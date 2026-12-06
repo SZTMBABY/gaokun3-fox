@@ -105,29 +105,38 @@ deploy.cmd --unboot   撤销上面那个设置
 
 Linux / macOS / Git Bash 里把 `deploy.cmd` 换成 `bash deploy.sh`，参数一样。
 
-### 装的时候如果发现 ESP 上已有一份不一样的 gk3boot
+### gk3boot 只有一条落点
 
-不自己选路，停下来问：
+就是 2026-12-06 手工部署走的那条：
+
+```
+EFI/gk3boot/0.3.0/gk3boot.efi
+```
+
+没有第二个位置，也不覆盖别人的文件。三种状态：
+
+| ESP 上这一份 | 脚本行为 |
+|---|---|
+| 不存在 | 新建目录并写入 |
+| 存在且 sha256 一致 | 跳过，不写 |
+| 存在但不一样 | **停下报错，什么都不写** |
+
+第三种会这样提示，然后退出：
 
 ```
 ── ESP 上的 gk3boot 与仓库这份不一致 ──
-  ESP ： EFI/gk3boot/0.2.0-e5.g3d0cb032e81a/gk3boot.efi
+  ESP ： EFI/gk3boot/0.3.0/gk3boot.efi
          127710 字节  sha256 74f68357…
   仓库： gk3boot 0.3.0
          144499 字节  sha256 279b2a54…
 
-  1) 覆盖 —— 用仓库这份替换 ESP 上的，旧的备份为 gk3boot.efi.bak-74f68357
-     注意：覆盖只支持最新的 1.0 版安卓（本机 ro.vendor.gaokun3.version=1.0.0）；
-           更早的系统请选第 2 项。
-  2) 不动它 —— 另放一份 fox/gk3boot.efi，只有 OrangeFox 用它
-  3) 取消
+  本仓库只有这一条落点，也不会覆盖别人的文件，所以先停下。
+  要装的话先把 ESP 上那份移走或换成配套的 0.3.0，再重跑；
+  如果那份其实是别的东西放的，先搞清楚它是谁放的。
+✗ 什么都没写
 ```
 
-`--overwrite-gk3boot` / `--keep-gk3boot` 可以预先表态；非交互环境（脚本、CI）遇到不一致
-又没表态时直接报错退出，不会替你选。
-
-三种情况里只有「不一致」会问；ESP 上没有这一版就直接建（= 2026-12-06 手工部署的做法），
-已经有且字节一致就跳过。
+这种情况只会在有人往同一个版本目录里放过别的二进制时出现，正常安装碰不到。
 
 ### 装完之后
 
@@ -148,8 +157,7 @@ deploy.cmd --boot
 ### 卸载
 
 `deploy.cmd --remove` 删掉本仓库加的东西：`loader/entries/gk3boot-fox.conf`、
-`fox/ramdisk.img`、`fox/gk3boot.efi`；如果当初选了「覆盖」、且那个 `.bak` 备份还在，
-会先把备份还原回去。
+`fox/ramdisk.img`，以及旧版可能留下的 `fox/gk3boot.efi`、`gaokun3-fox-*`。
 
 `EFI/gk3boot/` 里的引导器本体**不删**：那是系统的东西，卸载后没人引用时由 ROM 的 HAL
 在下次开机自己回收。`loader.conf` 与 Android 条目一个字节都不动。
@@ -176,7 +184,7 @@ deploy.cmd --boot
 
 1. 校验 `ramdisk/orangefox-gaokun3.ramdisk.img` 的 sha256（有伴随文件就比对）
 2. 找到设备，读出当前槽（`_a` 或 `_b`）、系统版本与 ESP 剩余空间
-3. 落 gk3boot：`EFI/gk3boot/<版本>/` 里没有就新建、有且一致就跳过、有但不一致就问（覆盖 / 另放）
+3. 落 gk3boot：`EFI/gk3boot/<版本>/` 里没有就新建、一致就跳过、不一致就停下报错（不覆盖、没有第二落点）
 4. 把 ramdisk 先推到 `/data`，复核 sha256，再拷进 ESP 的 `fox/`
 5. 写 `loader/entries/gk3boot-fox.conf`（内容见下），再回读核对 sha256
 6. 每一步都回读比对——ESP 是 FAT，写到一半的文件会让机器下次开机直接黑屏
@@ -199,8 +207,7 @@ initrd。没有 `linux` / `devicetree` / `androidboot.*`——那些由 gk3boot 
 | 路径 | 何时写 |
 |---|---|
 | `fox/ramdisk.img` | 内容变了才写（sha 一致就跳过） |
-| `EFI/gk3boot/<版本>/gk3boot.efi` | 不存在就新建；字节一致就跳过；不一致时按你的选择覆盖（旧的留 `.bak-<sha8>`，卸载时还原） |
-| `fox/gk3boot.efi` | 只在「不一致」里选了「不动它」时写 |
+| `EFI/gk3boot/<版本>/gk3boot.efi` | 不存在就新建；一致就跳过；不一致就停下报错，不写 |
 | `loader/entries/gk3boot-fox.conf` | 每次安装 |
 | `LoaderEntryOneShot`（EFI 变量） | 只有 `--boot` / `--unboot` 会碰 |
 
@@ -254,20 +261,20 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 - 本脚本 `--install` / `--status` / `--remove` 在真机上往返跑过：`--remove` 删掉条目与 ramdisk
   （ESP 剩 130 MiB），再装回去后 ramdisk 与条目的 sha256 与之前逐字节相同，
   ESP 剩余回到同一个值（109452 KiB）；重复安装会判定「已是最新」而跳过整块写入
-- 菜单、`--dry-run`、以及「遇到不一致时给两个选项」的提示路径，都在真机上跑通过
-  （不一致用临时改 `gk3boot/VERSION` 指向 ESP 上那个 0.2.0 目录来造，只跑到演练，没有真写）
+- 菜单、`--dry-run`、三种 gk3boot 状态（不存在 / 一致 / 不一致）的提示路径都在真机上跑过：
+  不一致用临时把 `gk3boot/VERSION` 指到 ESP 上那个 0.2.0 目录来造，确认它会报错退出、不写任何东西；
+  「不存在」用临时改成 0.9.9 造，只跑到演练（没有真建目录）
 
 **未验证（如实列出）**
 
 - `--boot` / `--unboot` 还没有在真机上跑过
-- 「覆盖」与「另放 `fox/gk3boot.efi`」这两条分支只在演练里验过，没有真写过 ESP，
-  也没有用它们启动过；本机走的是「已有且字节一致 → 跳过」
+- 「落点不存在 → 新建目录写入」这条分支没有真写过 ESP，也没有用新建出来的那份启动过；
+  本机走的是「已存在且字节一致 → 跳过」
 - recovery 里的 ADB 没有枚举成功，原因未定位
 - 在 OrangeFox 里刷 A/B OTA 包不可用（`update_engine` 起不来，属 HIDL/AIDL 代际不匹配，
   与槽位无关）；需要刷包时走系统自带的 AOSP recovery
 
-如果安装跑出问题，`--remove` 会把它铺的东西全删掉（连旧版铺过的路径、以及覆盖时留下的备份
-一起处理），`loader.conf`、Android 条目与 `EFI/gk3boot/` 里的引导器本体不受影响。
+如果安装跑出问题，`--remove` 会把它铺的东西全删掉（连旧版铺过的路径一起），`loader.conf`、Android 条目与 `EFI/gk3boot/` 里的引导器本体不受影响。
 
 ---
 
@@ -280,7 +287,7 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 | 看不到设备 | 没允许 USB 调试 | 设备上点允许；`adb devices` 检查 |
 | 提示需要 root | `adb shell` 降成了 shell 用户 | 在设备上给 adb 授权 su |
 | 提示没有 ramdisk | 没下成品 | 按「先取成品」从 Releases 下载放回 `ramdisk/` |
-| 提示「遇到不一致但当前不是交互终端」 | 用脚本/管道跑，又没表态 | 加 `--overwrite-gk3boot` 或 `--keep-gk3boot` |
+| 提示「ESP 上的 gk3boot 与仓库这份不一致」 | 同一个版本目录里被放过别的二进制 | 先弄清是谁放的；确认可弃后再手工移走，重跑安装 |
 | 选了 OrangeFox 开机黑屏 | gk3boot 或 ramdisk 有问题 | 长按电源 15 秒硬关机，正常开机；然后 `--remove` |
 | 开机菜单里没有这一项 | 条目没写成功 | `--status` 看条目在不在；不在就重跑 `--install` |
 | 想彻底清掉 | | `deploy.cmd --remove` |

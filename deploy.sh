@@ -10,8 +10,6 @@
 #   bash deploy.sh --boot       把【下一次】启动设为 OrangeFox（写 EFI 变量，不重启）
 #   bash deploy.sh --unboot     撤销上一次 --boot
 #   bash deploy.sh --dry-run    演练：全部走一遍但不写 ESP
-#   bash deploy.sh --overwrite-gk3boot / --keep-gk3boot
-#                               遇到 ESP 上的 gk3boot 与仓库这份不一致时，预先表态（见下）
 #
 # ★ 条目走 gk3boot 的 gk3.initrd，而不是「同一个内核 + 换一个 initrd」的普通条目。
 #   普通条目要把内核命令行抄进自己条目里，而 androidboot.slot_suffix 是个字面常量：
@@ -23,11 +21,14 @@
 #
 # ★ gk3boot 是硬依赖：0.3.0 才有 gk3.initrd。本仓库内嵌 0.3.0 的 gk3boot.efi
 #   （144,499 B，来自 gaokun3-dev/gk3boot 的 release，sha256 已核对）。
-#   安装位置与 2026-12-06 手工部署的方式一致：放进 EFI/gk3boot/<版本>/，只让本仓库的条目指它，
-#   Android 条目与 Android 正在用的那份 gk3boot 一个字节都不动。
 #
-# ★ ESP 上那一份与仓库这份不一致时（版本不同、或同版本但字节不同），不自己选路：
-#   停下来给两个选项（覆盖 / 另放一份），交互输入或 --overwrite-gk3boot / --keep-gk3boot 表态。
+# ★ 只有一条落点，就是 2026-12-06 手工部署走的那条：
+#       EFI/gk3boot/<仓库里的版本>/gk3boot.efi
+#   只让本仓库的条目指它；Android 正在用的那份（另一个版本目录）一个字节都不动。
+#   没有第二落点、也不覆盖：
+#     不存在 → 新建目录写入
+#     已一致 → 跳过
+#     不一致 → 停下来报错，什么都不写，先人工处理再重跑
 set -uo pipefail
 
 # MSYS（Git for Windows 的 bash）会把看起来像 Unix 绝对路径的参数改写成 Windows 路径，
@@ -44,13 +45,14 @@ GK3_VER_FILE="$REPO/gk3boot/VERSION"
 
 # ESP 上的路径（一律 ESP 根相对，不带前导斜杠；条目里的 efi/options 才带）
 RAMDISK_ESP=fox/ramdisk.img
-GK3_OWN_ESP=fox/gk3boot.efi
 ENTRY_ESP=loader/entries/gk3boot-fox.conf
 ENTRY_ID=gk3boot-fox
+# GK3_ESP 依赖 GK3_VER，等读完 gk3boot/VERSION 再拼（见下面的参数解析之后）
 
-# 旧版（2026-11-30 那版）铺过的东西
+# 旧版（2026-11-30 那版）铺过的东西，卸载时一并清理
 LEGACY_ENTRY_PREFIX=gaokun3-fox
 LEGACY_IMG=orangefox-gaokun3.ramdisk.img
+LEGACY_GK3_ESP=fox/gk3boot.efi
 
 ESP_DIR=/mnt/gaokun3_fox                 # 设备上的临时挂载点
 TMP_DIR=/data/local/tmp/gaokun3-fox
@@ -61,15 +63,11 @@ VAR=LoaderEntryOneShot-$GUID
 ACTION=""
 ASSUME_YES=0
 DRY_RUN=0
-GK3_DECISION=""
 GK3_VER=""
-GK3_PICK=""
 for a in "$@"; do
     case "$a" in
     --install|--deploy) ACTION=--install ;;
     --status|--remove|--boot|--unboot) ACTION=$a ;;
-    --overwrite-gk3boot) GK3_DECISION=overwrite ;;
-    --keep-gk3boot) GK3_DECISION=keep ;;
     --yes|-y) ASSUME_YES=1 ;;
     --dry-run) DRY_RUN=1 ASSUME_YES=1 ;;
     -h|--help) sed -n '3,/^set -uo pipefail/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \?//'; exit 0 ;;
@@ -185,8 +183,7 @@ check_local() {
     [ -n "$GK3_VER" ] || die "$GK3_VER_FILE 是空的（里面应是 gk3boot 版本号，如 0.3.0）"
 }
 
-# ── 条目的唯一生成点 ──────────────────────────────────────────────────────
-# 生成到本地文件，再推送覆盖 —— 演练与实写走同一段逻辑，演练因此也能验出写错。
+# 条目的唯一生成点：生成到本地文件再推送覆盖，演练与实写走同一段逻辑。
 # 字段顺序与 gk3boot 自己写的条目一致（title/version/sort-key/efi/options），
 # options 只有 gk3.dispatch=1 与 gk3.initrd=，不含任何 androidboot.*。
 make_entry() {   # $1 = 输出文件；$2 = efi 路径（带前导斜杠）
@@ -223,58 +220,6 @@ if [ $# -eq 0 ]; then
 fi
 ACTION=${ACTION:---install}
 
-# ── gk3boot 的落点与「不一致时怎么办」─────────────────────────────────────
-# 目标路径固定 EFI/gk3boot/<仓库里的版本>/gk3boot.efi —— 与 2026-12-06 手工部署一致，
-# 也是 gk3boot 自己生态里的位置。Android 正在用的那份（可能是别的版本目录）永不触碰。
-# 判定 ESP 上这一份的状态：new（不存在）/ reuse（字节一致）/ mismatch（存在但不同）。
-# 只回显判定结果；调用方若要在提示里用 sha256，自己先取一次放到 gk3_esp_sha
-# （函数里的赋值进不了父 shell —— 它总是被 $(...) 包着调用）。
-gk3_state() {
-    local cur
-    cur=$(sha_dev "$ESP_DIR/$GK3_ESP")
-    if [ -z "$cur" ]; then echo new
-    elif [ "$(sha_local "$GK3_LOCAL")" = "$cur" ]; then echo reuse
-    else echo mismatch
-    fi
-}
-
-# 不一致时把两个选项摆出来，结果放进 GK3_PICK（overwrite / keep）。
-# 不用 $(...) 包它：那会把 read 与 die 关进子 shell，取消就变成静默继续了。
-ask_gk3() {
-    local esp_bytes
-    esp_bytes=$(bytes "$ESP_DIR/$GK3_ESP")
-    step "ESP 上的 gk3boot 与仓库这份不一致"
-    say "ESP ： $GK3_ESP"
-    say "       ${esp_bytes:-?} 字节  sha256 $gk3_esp_sha"
-    say "仓库： gk3boot $GK3_VER"
-    say "       $(wc -c < "$GK3_LOCAL" | tr -d ' \n') 字节  sha256 $(sha_local "$GK3_LOCAL")"
-    echo
-    echo "  1) 覆盖 —— 用仓库这份替换 ESP 上的，旧的备份为 gk3boot.efi.bak-$(printf '%s' "$gk3_esp_sha" | cut -c1-8)"
-    echo "     注意：覆盖只支持最新的 1.0 版安卓（本机 ro.vendor.gaokun3.version=$ROM_VER）；"
-    echo "           更早的系统请选第 2 项。"
-    echo "  2) 不动它 —— 另放一份 fox/gk3boot.efi，只有 OrangeFox 用它"
-    echo "  3) 取消"
-    echo
-    if [ -n "$GK3_DECISION" ]; then
-        GK3_PICK=$GK3_DECISION
-        say "按参数表态：$GK3_PICK"
-        return 0
-    fi
-    if [ ! -t 0 ]; then
-        die "遇到不一致但当前不是交互终端。请加 --overwrite-gk3boot 或 --keep-gk3boot 明确表态。"
-    fi
-    printf '选择 [2]：'
-    local ans; ans=""
-    read -r ans || ans=""
-    ans=${ans%$'\r'}
-    case "${ans:-2}" in
-    1) GK3_PICK=overwrite ;;
-    2) GK3_PICK=keep ;;
-    3|q|Q) die "已取消，什么都没写" ;;
-    *) die "没有这个选项：$ans" ;;
-    esac
-}
-
 # ── --status ──────────────────────────────────────────────────────────────
 if [ "$ACTION" = --status ]; then
     step "设备"
@@ -288,49 +233,38 @@ if [ "$ACTION" = --status ]; then
         say "$ENTRY_ESP（$(bytes "$ESP_DIR/$ENTRY_ESP") 字节，sha256 $(sha_dev "$ESP_DIR/$ENTRY_ESP")）"
         S "sed 's/^/    /' $ESP_DIR/$ENTRY_ESP"
         cur_efi=$(S "awk '/^efi[ \\t]/{print \$2}' $ESP_DIR/$ENTRY_ESP")
-        if [ -n "$cur_efi" ]; then
-            say "gk3boot：$cur_efi"
-            if [ -f "$GK3_LOCAL" ] && [ -n "$GK3_VER" ]; then
-                if [ "$(sha_dev "$ESP_DIR$cur_efi")" = "$(sha_local "$GK3_LOCAL")" ]; then
-                    say "  与仓库内嵌的 $GK3_VER 字节一致"
-                else
-                    say "  与仓库内嵌的 $GK3_VER 不一致"
-                fi
-            fi
-        fi
+        [ -n "$cur_efi" ] && say "gk3boot：$cur_efi"
     else
         say "没有 $ENTRY_ESP —— 还没装过，或已经被卸载"
     fi
     step "本仓库铺的文件"
-    for p in "$RAMDISK_ESP" "$GK3_OWN_ESP"; do
-        if Sex "test -f '$ESP_DIR/$p'"; then
-            say "$p  $(bytes "$ESP_DIR/$p") 字节  sha256 $(sha_dev "$ESP_DIR/$p")"
-        else
-            say "$p  不存在"
-        fi
-    done
+    if Sex "test -f '$ESP_DIR/$RAMDISK_ESP'"; then
+        say "$RAMDISK_ESP  $(bytes "$ESP_DIR/$RAMDISK_ESP") 字节  sha256 $(sha_dev "$ESP_DIR/$RAMDISK_ESP")"
+    else
+        say "$RAMDISK_ESP  不存在"
+    fi
+    say "gk3boot 落点：$GK3_ESP"
+    esp_sha=$(sha_dev "$ESP_DIR/$GK3_ESP")
+    if [ -z "$esp_sha" ]; then
+        say "  这一份还不存在（安装时会新建）"
+    elif [ -f "$GK3_LOCAL" ] && [ "$esp_sha" = "$(sha_local "$GK3_LOCAL")" ]; then
+        say "  已就位，字节与仓库内嵌的 $GK3_VER 一致（$(bytes "$ESP_DIR/$GK3_ESP") 字节）"
+    else
+        say "  已存在但与仓库内嵌的 $GK3_VER 不一致 —— 安装会停下报错，需人工处理"
+    fi
     step "ESP 上的 gk3boot 版本目录"
     S "for f in $ESP_DIR/EFI/gk3boot/*/gk3boot.efi; do
          [ -f \"\$f\" ] || continue
          d=\$(dirname \"\$f\"); v=\$(basename \"\$d\")
          printf '  %-28s %8s  %s\\n' \"\$v\" \"\$(wc -c < \"\$f\" | tr -d ' ')\" \"\$(sha256sum \"\$f\" | cut -c1-16)\"
        done; true"
-    if Sex "test -f '$ESP_DIR/$GK3_ESP'"; then
-        case "$(gk3_state)" in
-        reuse) say "本仓库要用的 $GK3_VER：已就位，字节一致（无需写入）" ;;
-        mismatch) say "本仓库要用的 $GK3_VER：已存在但字节不同（安装时会问覆盖还是另放）" ;;
-        esac
-    else
-        say "本仓库要用的 $GK3_VER：还没有（安装时按手工部署的方式新建）"
-    fi
-    S "ls $ESP_DIR/EFI/gk3boot/*/gk3boot.efi.bak-* 2>/dev/null | sed 's|.*/|  旧版备份：|'; true"
     step "Android 正在用的那份"
     S "for f in $ESP_DIR/loader/entries/gk3boot-android-*.conf; do
          [ -f \"\$f\" ] || continue
          printf '  %s → %s\\n' \"\$(basename \"\$f\")\" \"\$(awk '/^efi[ \\t]/{print \$2}' \"\$f\")\"
        done; true"
     step "旧版残留"
-    old=$(S "ls $ESP_DIR/loader/entries/${LEGACY_ENTRY_PREFIX}-*.conf 2>/dev/null | sed 's|.*/|  |'; ls $ESP_DIR/*/android/slot*/$LEGACY_IMG 2>/dev/null | sed 's|.*/|  |'; true")
+    old=$(S "ls $ESP_DIR/loader/entries/${LEGACY_ENTRY_PREFIX}-*.conf 2>/dev/null | sed 's|.*/|  |'; ls $ESP_DIR/$LEGACY_GK3_ESP 2>/dev/null | sed 's|.*/|  |'; ls $ESP_DIR/*/android/slot*/$LEGACY_IMG 2>/dev/null | sed 's|.*/|  |'; true")
     [ -n "$old" ] && echo "$old" || say "（无）"
     step "下一次启动"
     S "mkdir -p $EFI_DIR; mountpoint -q $EFI_DIR || mount -t efivarfs none $EFI_DIR 2>/dev/null
@@ -384,8 +318,8 @@ fi
 if [ "$ACTION" = --remove ]; then
     step "将要做的事"
     say "删 loader/entries/$ENTRY_ESP"
-    say "删 fox/ramdisk.img、fox/gk3boot.efi（存在才删）"
-    say "若 EFI/gk3boot/*/ 下有本脚本留下的 .bak 备份，还原成 gk3boot.efi"
+    say "删 fox/ramdisk.img（存在才删）"
+    say "顺手清理旧版留下的 fox/gk3boot.efi 与 gaokun3-fox-*"
     say "不删 EFI/gk3boot/ 里的引导器本体 —— 那是系统的东西，没人引用时由系统自己回收"
     say "不改 loader.conf、不动 Android 条目"
     if [ "$ASSUME_YES" = 0 ] && [ "$DRY_RUN" = 0 ]; then
@@ -402,16 +336,11 @@ if [ "$ACTION" = --remove ]; then
     fi
     need_mounted rw
     step "删除"
-    S "for f in $ESP_DIR/$ENTRY_ESP $ESP_DIR/$RAMDISK_ESP $ESP_DIR/$GK3_OWN_ESP; do
+    S "for f in $ESP_DIR/$ENTRY_ESP $ESP_DIR/$RAMDISK_ESP $ESP_DIR/$LEGACY_GK3_ESP; do
          [ -f \$f ] && { rm -f \$f; echo \"  删 \$f\"; }
        done
        for f in $ESP_DIR/loader/entries/${LEGACY_ENTRY_PREFIX}-*.conf $ESP_DIR/*/android/slot*/$LEGACY_IMG; do
          [ -f \$f ] && { rm -f \$f; echo \"  删（旧版）\$f\"; }
-       done
-       for b in $ESP_DIR/EFI/gk3boot/*/gk3boot.efi.bak-*; do
-         [ -f \"\$b\" ] || continue
-         d=\$(dirname \"\$b\")
-         cp -f \"\$b\" \"\$d/gk3boot.efi\" && rm -f \"\$b\" && echo \"  还原 \$(dirname \"\$b\" | sed 's|.*/||')/gk3boot.efi（来自备份）\"
        done
        rmdir $ESP_DIR/fox 2>/dev/null && echo \"  删空目录 $ESP_DIR/fox\"
        sync; true"
@@ -447,22 +376,29 @@ say "系统版本 ro.vendor.gaokun3.version=$ROM_VER"
 need_mounted ro
 free_kb=$(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'")
 already=$(sha_dev "$ESP_DIR/$RAMDISK_ESP")
-
-# 决定 gk3boot 怎么落：
-#   new      ESP 上没有这一版 → 新建目录写入（= 手工部署的做法，不问）
-#   reuse    已有且字节一致   → 直接用，不写
-#   mismatch 已有但不一样     → 问：覆盖（备份旧文件）/ 另放一份 fox/gk3boot.efi
 gk3_esp_sha=$(sha_dev "$ESP_DIR/$GK3_ESP")
-GK3_MODE=$(gk3_state)
-if [ "$GK3_MODE" = mismatch ]; then
-    ask_gk3
-    if [ "$GK3_PICK" = overwrite ]; then GK3_MODE=overwrite; else GK3_MODE=own; fi
+
+# 只有一条落点，三种状态：
+#   new     不存在 → 新建目录写入
+#   reuse   字节一致 → 跳过
+#   other   存在但不一致 → 报错退出，什么都不写（不覆盖、也没有第二落点）
+if [ -z "$gk3_esp_sha" ]; then
+    GK3_MODE=new
+elif [ "$gk3_esp_sha" = "$gk3_want" ]; then
+    GK3_MODE=reuse
+else
+    step "ESP 上的 gk3boot 与仓库这份不一致"
+    say "ESP ： $GK3_ESP"
+    say "       $(bytes "$ESP_DIR/$GK3_ESP") 字节  sha256 $gk3_esp_sha"
+    say "仓库： gk3boot $GK3_VER"
+    say "       $(wc -c < "$GK3_LOCAL" | tr -d ' \n') 字节  sha256 $gk3_want"
+    echo
+    say "本仓库只有这一条落点，也不会覆盖别人的文件，所以先停下。"
+    say "要装的话先把 ESP 上那份移走或换成配套的 $GK3_VER，再重跑；"
+    say "如果那份其实是别的东西放的，先搞清楚它是谁放的。"
+    die "什么都没写"
 fi
-case "$GK3_MODE" in
-own) EFI_PATH="/$GK3_OWN_ESP" ;;
-*)   EFI_PATH="/$GK3_ESP" ;;
-esac
-make_entry "$REPO/.entry-preview.conf" "$EFI_PATH"
+make_entry "$REPO/.entry-preview.conf" "/$GK3_ESP"
 entry_sha=$(sha_local "$REPO/.entry-preview.conf")
 
 step "将要做的事"
@@ -472,19 +408,18 @@ else
     say "1. 写 $RAMDISK_ESP（$(human "$size")）"
 fi
 case "$GK3_MODE" in
-new)       say "2. 新建 EFI/gk3boot/$GK3_VER/ 并写入 gk3boot.efi（Android 用的那份不动，条目仍指它）" ;;
-reuse)     say "2. EFI/gk3boot/$GK3_VER/gk3boot.efi 已就位且字节一致，跳过" ;;
-overwrite) say "2. 覆盖 EFI/gk3boot/$GK3_VER/gk3boot.efi（旧文件备份为 .bak-$(printf '%s' "$gk3_esp_sha" | cut -c1-8)）" ;;
-own)       say "2. 另放一份 $GK3_OWN_ESP（EFI/gk3boot/ 里那份不动）" ;;
+new)   say "2. 新建 EFI/gk3boot/$GK3_VER/ 并写入 gk3boot.efi（Android 用的那份不动，条目仍指它）" ;;
+reuse) say "2. EFI/gk3boot/$GK3_VER/gk3boot.efi 已就位且字节一致，跳过" ;;
 esac
 say "3. 写 $ENTRY_ESP（$(wc -c < "$REPO/.entry-preview.conf" | tr -d ' \n') 字节）"
 say "4. 不改 loader.conf 的 default —— 平时开机仍然进 Android"
 say "5. Android 条目（gk3boot-android-*.conf）与它正在用的 gk3boot 一个字节都不动"
 
-# 余量 = ramdisk（若需重写）+ gk3boot（若需写）+ 条目。ESP 只有 303104 KiB 且与系统共享，写一半比拒绝写更糟。
+# 余量 = ramdisk（若需重写）+ gk3boot（若需新建）+ 条目。ESP 只有 303104 KiB 且与系统共享，
+# 写一半比拒绝写更糟。
 need_kb=64
 [ "$already" = "$want" ] || need_kb=$(( (size + 1023) / 1024 + 64 ))
-case "$GK3_MODE" in new|overwrite|own) need_kb=$(( need_kb + 160 )) ;; esac
+[ "$GK3_MODE" = new ] && need_kb=$(( need_kb + 160 ))
 step "ESP 空间"
 say "需要 ${need_kb} KiB，剩余 ${free_kb:-0} KiB"
 [ "${free_kb:-0}" -ge "$need_kb" ] || die "ESP 空间不够：需要 ${need_kb} KiB，只剩 ${free_kb} KiB"
@@ -529,36 +464,22 @@ if do_write; then
     fi
 
     # ── gk3boot ──
-    case "$GK3_MODE" in
-    reuse)
+    if [ "$GK3_MODE" = reuse ]; then
         step "gk3boot"
         say "已就位且字节一致，跳过"
-        ;;
-    new|overwrite|own)
+    else
         step "gk3boot"
         need_mounted rw
-        if [ "$GK3_MODE" = overwrite ]; then
-            bak="$ESP_DIR/EFI/gk3boot/$GK3_VER/gk3boot.efi.bak-$(printf '%s' "$gk3_esp_sha" | cut -c1-8)"
-            Sex "cp -f '$ESP_DIR/$GK3_ESP' '$bak'" || die "备份旧 gk3boot 失败（$bak）"
-            say "旧的已备份：$(basename "$bak")"
-        fi
         push_to "$GK3_LOCAL" "$TMP_DIR/gk3boot.efi"
         got=$(sha_dev "$TMP_DIR/gk3boot.efi")
         [ "$got" = "$gk3_want" ] || die "gk3boot.efi 推到设备后 sha256 变了（$got）"
-        if [ "$GK3_MODE" = own ]; then
-            dst="$ESP_DIR/$GK3_OWN_ESP"
-            Sex "mkdir -p $ESP_DIR/fox" || die "建不出 $ESP_DIR/fox"
-        else
-            dst="$ESP_DIR/$GK3_ESP"
-            Sex "mkdir -p '$ESP_DIR/EFI/gk3boot/$GK3_VER'" || die "建不出 EFI/gk3boot/$GK3_VER"
-        fi
-        Sex "cp $TMP_DIR/gk3boot.efi '$dst'" || die "写 gk3boot.efi 失败"
+        Sex "mkdir -p '$ESP_DIR/EFI/gk3boot/$GK3_VER'" || die "建不出 EFI/gk3boot/$GK3_VER"
+        Sex "cp $TMP_DIR/gk3boot.efi '$ESP_DIR/$GK3_ESP'" || die "写 gk3boot.efi 失败"
         S "sync"
-        got=$(sha_dev "$dst")
+        got=$(sha_dev "$ESP_DIR/$GK3_ESP")
         [ "$got" = "$gk3_want" ] || die "写进 ESP 后 gk3boot.efi sha256 是 $got，期望 $gk3_want"
         say "已写入，回读 sha256 一致"
-        ;;
-    esac
+    fi
 
     # ── 条目 ──
     step "条目"
@@ -572,10 +493,10 @@ if do_write; then
 
     step "ESP 上现在的状态"
     S "sed 's/^/  /' $ESP_DIR/$ENTRY_ESP
-       for f in $ESP_DIR/$RAMDISK_ESP $ESP_DIR/$GK3_OWN_ESP; do
+       for f in $ESP_DIR/$RAMDISK_ESP $ESP_DIR/$GK3_ESP; do
          [ -f \$f ] && ls -l \$f | awk '{printf \"  %s  %s 字节\\n\", \$NF, \$5}'
        done; true"
-    say "ESP 剩余 $(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'") KiB"
+    say "ESP 剩余 $(S "df -k /mnt/gaokun3_fox | tail -1 | awk '{print \$4}'") KiB"
     S "rm -rf $TMP_DIR" >/dev/null 2>&1
 fi
 

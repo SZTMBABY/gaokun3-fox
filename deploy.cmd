@@ -14,8 +14,7 @@ rem    deploy.cmd --dry-run     演练，打印要写入的条目但不写 ESP
 rem    deploy.cmd --remove      撤掉铺过的东西
 rem    deploy.cmd --boot        下一次启动进 OrangeFox（不重启）
 rem    deploy.cmd --unboot      撤销上一次 --boot
-rem    deploy.cmd --overwrite-gk3boot / --keep-gk3boot
-rem                              ESP 上的 gk3boot 与仓库不一致时预先表态
+
 rem ===========================================================================
 setlocal
 
