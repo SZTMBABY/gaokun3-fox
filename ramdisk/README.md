@@ -29,7 +29,7 @@ ramdisk/orangefox-gaokun3.ramdisk.img.sha256
 ```
 
 然后 `deploy.cmd --status` 能正常识别（`--status` 不需要这两个文件；
-`--deploy` 需要，并且会先验 sha256）。
+`--install` 需要，并且会先验 sha256）。
 
 ## 手里已经有一份的时候
 

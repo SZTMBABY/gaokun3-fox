@@ -6,12 +6,16 @@ rem  双击本文件即可。它只做一件事：找到 Git for Windows 自带�
 rem  把真正的逻辑交给同目录的 deploy.sh。
 rem  部署逻辑只有一份（deploy.sh），Linux / macOS 上直接 bash deploy.sh 也能用。
 rem
-rem  也可以带参数跑：
+rem  不带参数就是菜单：安装 / 卸载 / 看现状。
+rem  也可以直接带参数跑：
+rem    deploy.cmd --install     装（先列清单等你确认）
 rem    deploy.cmd --status      看现在铺了什么（只读，不改设备）
 rem    deploy.cmd --dry-run     演练，打印要写入的条目但不写 ESP
 rem    deploy.cmd --remove      撤掉铺过的东西
 rem    deploy.cmd --boot        下一次启动进 OrangeFox（不重启）
 rem    deploy.cmd --unboot      撤销上一次 --boot
+rem    deploy.cmd --overwrite-gk3boot / --keep-gk3boot
+rem                              ESP 上的 gk3boot 与仓库不一致时预先表态
 rem ===========================================================================
 setlocal
 

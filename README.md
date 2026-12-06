@@ -81,10 +81,21 @@ ramdisk 有 23.5 MiB，没有放进 git（每次 clone 都拉一遍不值）。�
 双击 deploy.cmd
 ```
 
-或者：
+双击后先给一个菜单：
 
 ```
-deploy.cmd            装（会先列清单等你确认）
+=== OrangeFox for gaokun3 ===
+
+  1) 安装 / 重新安装
+  2) 卸载
+  3) 只看现状（不写任何东西）
+  q) 退出
+```
+
+也可以直接用参数：
+
+```
+deploy.cmd --install  装（会先列清单等你确认）
 deploy.cmd --status   只读，看现在装了什么、还剩多少空间
 deploy.cmd --dry-run  演练，把条目内容打出来但不写 ESP
 deploy.cmd --remove   卸载
@@ -93,6 +104,30 @@ deploy.cmd --unboot   撤销上面那个设置
 ```
 
 Linux / macOS / Git Bash 里把 `deploy.cmd` 换成 `bash deploy.sh`，参数一样。
+
+### 装的时候如果发现 ESP 上已有一份不一样的 gk3boot
+
+不自己选路，停下来问：
+
+```
+── ESP 上的 gk3boot 与仓库这份不一致 ──
+  ESP ： EFI/gk3boot/0.2.0-e5.g3d0cb032e81a/gk3boot.efi
+         127710 字节  sha256 74f68357…
+  仓库： gk3boot 0.3.0
+         144499 字节  sha256 279b2a54…
+
+  1) 覆盖 —— 用仓库这份替换 ESP 上的，旧的备份为 gk3boot.efi.bak-74f68357
+     注意：覆盖只支持最新的 1.0 版安卓（本机 ro.vendor.gaokun3.version=1.0.0）；
+           更早的系统请选第 2 项。
+  2) 不动它 —— 另放一份 fox/gk3boot.efi，只有 OrangeFox 用它
+  3) 取消
+```
+
+`--overwrite-gk3boot` / `--keep-gk3boot` 可以预先表态；非交互环境（脚本、CI）遇到不一致
+又没表态时直接报错退出，不会替你选。
+
+三种情况里只有「不一致」会问；ESP 上没有这一版就直接建（= 2026-12-06 手工部署的做法），
+已经有且字节一致就跳过。
 
 ### 装完之后
 
@@ -109,6 +144,15 @@ deploy.cmd --boot
 
 **重启前请确认机器旁边有人能按电源键。** 如果 OrangeFox 在你的这版内核上起不来，
 屏幕会黑着或卡住，只能长按电源 15 秒硬关机。
+
+### 卸载
+
+`deploy.cmd --remove` 删掉本仓库加的东西：`loader/entries/gk3boot-fox.conf`、
+`fox/ramdisk.img`、`fox/gk3boot.efi`；如果当初选了「覆盖」、且那个 `.bak` 备份还在，
+会先把备份还原回去。
+
+`EFI/gk3boot/` 里的引导器本体**不删**：那是系统的东西，卸载后没人引用时由 ROM 的 HAL
+在下次开机自己回收。`loader.conf` 与 Android 条目一个字节都不动。
 
 ---
 
@@ -128,11 +172,11 @@ deploy.cmd --boot
 
 ## 脚本做了什么
 
-`--deploy` 会：
+安装会：
 
 1. 校验 `ramdisk/orangefox-gaokun3.ramdisk.img` 的 sha256（有伴随文件就比对）
-2. 找到设备，读出当前槽（`_a` 或 `_b`）与 ESP 剩余空间
-3. 决定用哪一份 gk3boot：ESP 上已有 ROM 装的同版本、且字节一致就复用；否则写自己的 `fox/gk3boot.efi`
+2. 找到设备，读出当前槽（`_a` 或 `_b`）、系统版本与 ESP 剩余空间
+3. 落 gk3boot：`EFI/gk3boot/<版本>/` 里没有就新建、有且一致就跳过、有但不一致就问（覆盖 / 另放）
 4. 把 ramdisk 先推到 `/data`，复核 sha256，再拷进 ESP 的 `fox/`
 5. 写 `loader/entries/gk3boot-fox.conf`（内容见下），再回读核对 sha256
 6. 每一步都回读比对——ESP 是 FAT，写到一半的文件会让机器下次开机直接黑屏
@@ -155,13 +199,14 @@ initrd。没有 `linux` / `devicetree` / `androidboot.*`——那些由 gk3boot 
 | 路径 | 何时写 |
 |---|---|
 | `fox/ramdisk.img` | 内容变了才写（sha 一致就跳过） |
-| `fox/gk3boot.efi` | 只在需要自己那份 gk3boot 时写 |
-| `loader/entries/gk3boot-fox.conf` | 每次 `--deploy` |
+| `EFI/gk3boot/<版本>/gk3boot.efi` | 不存在就新建；字节一致就跳过；不一致时按你的选择覆盖（旧的留 `.bak-<sha8>`，卸载时还原） |
+| `fox/gk3boot.efi` | 只在「不一致」里选了「不动它」时写 |
+| `loader/entries/gk3boot-fox.conf` | 每次安装 |
 | `LoaderEntryOneShot`（EFI 变量） | 只有 `--boot` / `--unboot` 会碰 |
 
-`EFI/gk3boot/<ver>/` 是 ROM 管的引导器目录，本脚本**只读**：先比 sha256，相同就复用，
-不同就改用自己那份，绝不覆盖。`loader.conf`、其它条目、`loader/entries/` 下 gk3boot 自己
-管理的条目一个字节都不动。
+`EFI/gk3boot/<版本>/` 与 2026-12-06 手工部署的位置一致：放我们这份，**只让本仓库的条目指它**。
+Android 正在用的那份（可能是另一个版本目录）永不触碰——`--status` 会把它单独列出来给你看。
+`loader.conf`、Android 条目、`loader/entries/` 下 gk3boot 自己管理的条目一个字节都不动。
 
 ### 目录名不写死
 
@@ -206,20 +251,23 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 - 做了一次**同版本 OTA**（`_a` → `_b`），fox 条目与 ramdisk 一个字节都没改，槽位自动跟到 `_b`，
   四个动态分区全部挂载成功、`bad geometry` 计数 0
 - 反向再验一次（`_b` → `_a`）结果一致
-- 部署脚本 `--deploy` / `--status` / `--remove` 在真机上往返跑过一遍：`--remove` 删掉条目与 ramdisk
-  （ESP 剩 130 MiB），`--deploy` 重铺后 ramdisk 与条目的 sha256 与写入前逐字节相同，
-  ESP 剩余回到同一个值（109452 KiB）；重复跑 `--deploy` 会判定「已是最新」而跳过整块写入
+- 本脚本 `--install` / `--status` / `--remove` 在真机上往返跑过：`--remove` 删掉条目与 ramdisk
+  （ESP 剩 130 MiB），再装回去后 ramdisk 与条目的 sha256 与之前逐字节相同，
+  ESP 剩余回到同一个值（109452 KiB）；重复安装会判定「已是最新」而跳过整块写入
+- 菜单、`--dry-run`、以及「遇到不一致时给两个选项」的提示路径，都在真机上跑通过
+  （不一致用临时改 `gk3boot/VERSION` 指向 ESP 上那个 0.2.0 目录来造，只跑到演练，没有真写）
 
 **未验证（如实列出）**
 
 - `--boot` / `--unboot` 还没有在真机上跑过
-- `fox/gk3boot.efi` 这条路径（自己那份 gk3boot）还没有实测过；本机走的是复用 ROM 装的那份
+- 「覆盖」与「另放 `fox/gk3boot.efi`」这两条分支只在演练里验过，没有真写过 ESP，
+  也没有用它们启动过；本机走的是「已有且字节一致 → 跳过」
 - recovery 里的 ADB 没有枚举成功，原因未定位
 - 在 OrangeFox 里刷 A/B OTA 包不可用（`update_engine` 起不来，属 HIDL/AIDL 代际不匹配，
   与槽位无关）；需要刷包时走系统自带的 AOSP recovery
 
-如果 `--deploy` 跑出问题，`--remove` 会把它铺的东西全删掉（连旧版铺过的路径一起），
-`loader.conf` 与 `EFI/gk3boot/` 不受影响。
+如果安装跑出问题，`--remove` 会把它铺的东西全删掉（连旧版铺过的路径、以及覆盖时留下的备份
+一起处理），`loader.conf`、Android 条目与 `EFI/gk3boot/` 里的引导器本体不受影响。
 
 ---
 
@@ -232,8 +280,9 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 | 看不到设备 | 没允许 USB 调试 | 设备上点允许；`adb devices` 检查 |
 | 提示需要 root | `adb shell` 降成了 shell 用户 | 在设备上给 adb 授权 su |
 | 提示没有 ramdisk | 没下成品 | 按「先取成品」从 Releases 下载放回 `ramdisk/` |
+| 提示「遇到不一致但当前不是交互终端」 | 用脚本/管道跑，又没表态 | 加 `--overwrite-gk3boot` 或 `--keep-gk3boot` |
 | 选了 OrangeFox 开机黑屏 | gk3boot 或 ramdisk 有问题 | 长按电源 15 秒硬关机，正常开机；然后 `--remove` |
-| 开机菜单里没有这一项 | 条目没写成功 | `--status` 看条目在不在；不在就重跑 `--deploy` |
+| 开机菜单里没有这一项 | 条目没写成功 | `--status` 看条目在不在；不在就重跑 `--install` |
 | 想彻底清掉 | | `deploy.cmd --remove` |
 
 ESP 共 296 MiB，跟系统共用。脚本会先算空间再写，不够就停，不会写半个文件。
@@ -247,7 +296,7 @@ ESP 共 296 MiB，跟系统共用。脚本会先算空间再写，不够就停�
 `<槽目录>/orangefox-gaokun3.ramdisk.img` 与 `loader/entries/gaokun3-fox-<slot>.conf`。
 那套做法在 OTA 换槽后会挂不上分区，已作废。
 
-`--remove` 会把这些旧路径一并删掉，`--status` 也会列出来。升级时直接跑一次 `--deploy` 即可，
+`--remove` 会把这些旧路径一并删掉，`--status` 也会列出来。升级时直接跑一次 `--install` 即可，
 新条目与旧条目名字不同，不会互相覆盖。
 
 ---
