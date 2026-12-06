@@ -148,7 +148,7 @@ ramdisk 有 23.5 MiB，没有放进 git（每次 clone 都拉一遍不值）。�
 ```
 deploy.cmd --install  装（会先列清单等你确认）
 deploy.cmd --status   只读，就打印上面那段状态，不写任何东西
-deploy.cmd --dry-run  演练，把条目内容打出来但不写 ESP
+deploy.cmd --dry-run  演练：只打印将要写的条目，不写 ESP、也不碰 EFI 变量
 deploy.cmd --remove   卸载
 deploy.cmd --boot     把「下一次」启动设为 OrangeFox（不重启）
 deploy.cmd --unboot   撤销上面那个设置
@@ -237,8 +237,9 @@ deploy.cmd --boot
 2. 找到设备，读出当前槽（`_a` 或 `_b`）、系统版本与 ESP 剩余空间
 3. 落 gk3boot：`EFI/gk3boot/<版本>/` 里没有就新建、一致就跳过、不一致就停下报错（不覆盖、没有第二落点）
 4. 把 ramdisk 先推到 `/data`，复核 sha256，再拷进 ESP 的 `fox/`
-5. 写 `loader/entries/gk3boot-fox.conf`（内容见下），再回读核对 sha256
-6. 每一步都回读比对——ESP 是 FAT，写到一半的文件会让机器下次开机直接黑屏
+5. 写 `loader/entries/gk3boot-fox.conf`（内容见下）：先写成同目录的 `.new`，回读核对 sha256，再改名覆盖
+6. ramdisk、gk3boot、条目三个文件都按这个顺序写——FAT 上改名是原子的，所以中途断电或失败只会留下一个 `.new`，
+   正在用的那份不会被写坏；内容没变时直接跳过，不重复写 ESP
 
 条目长这样：
 

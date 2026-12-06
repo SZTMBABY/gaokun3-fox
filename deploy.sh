@@ -78,11 +78,15 @@ for a in "$@"; do
     esac
 done
 [ -f "$GK3_VER_FILE" ] && GK3_VER=$(tr -d ' \r\n' < "$GK3_VER_FILE")
-GK3_ESP=EFI/gk3boot/$GK3_VER/gk3boot.efi
 
 say()  { echo "  $*"; }
 step() { echo; echo "── $* ──"; }
 die()  { echo "✗ $*" >&2; exit 1; }
+
+# 版本号缺失时先停：否则 GK3_ESP 会拼成 EFI/gk3boot//gk3boot.efi 这种怪路径，
+# --status 会照着它去比对，报出来的结论没有意义。
+[ -n "$GK3_VER" ] || die "$GK3_VER_FILE 不存在或是空的（里面应是版本号，如 0.3.0）—— 仓库不完整"
+GK3_ESP=EFI/gk3boot/$GK3_VER/gk3boot.efi
 
 # ── 找 adb ────────────────────────────────────────────────────────────────
 # 不写死任何路径：每台机器的 adb 位置都不一样。顺序是
@@ -162,6 +166,20 @@ push_to() {   # $1 = 本地文件，$2 = 设备路径
         die "adb push 到 $2 失败：$(printf '%s\n' "$out" | tail -1)"
 }
 
+# 写 ESP 上的文件：先写到同目录的 .new，回读 sha256 确认，再 mv 覆盖。
+# FAT 上 rename 是原子的，所以中途断电或 cp 失败只会留下一个 .new，
+# 不会把正在用的那份写坏 —— 否则 gk3boot.efi 写一半，下次安装会卡在「不一致」分支，
+# 只能人工去 ESP 上删文件。
+install_file() {   # $1 设备侧源、$2 目标路径、$3 期望 sha256、$4 显示名
+    local src=$1 dst=$2 tmp=$2.new want=$3 name=$4 got
+    Sex "cp '$src' '$tmp'" || die "写 $name 失败（$tmp）"
+    S "sync"
+    got=$(sha_dev "$tmp")
+    [ "$got" = "$want" ] || { Sex "rm -f '$tmp'"; die "$name 落盘后 sha256 是 ${got:-空}，期望 $want —— 已放弃，原文件没被动过"; }
+    Sex "mv -f '$tmp' '$dst'" || { Sex "rm -f '$tmp'"; die "把 $name 换到位失败（$dst）"; }
+    S "sync"
+}
+
 # ── 前置检查 ──────────────────────────────────────────────────────────────
 [ "$(S 'echo ok')" = ok ] || die "adb 连不上 $SER（adb devices 看看）"
 
@@ -188,7 +206,11 @@ mount_esp() {   # $1 = ro|rw；成功回 OK
        echo OK"
 }
 umount_esp() { S "mountpoint -q $ESP_DIR && umount $ESP_DIR; rmdir $ESP_DIR 2>/dev/null" >/dev/null 2>&1; }
-trap umount_esp EXIT
+umount_efivars() { S "mountpoint -q $EFI_DIR && umount $EFI_DIR" >/dev/null 2>&1; }
+# 退出时两个挂载点都收干净：efivarfs 不收的话，最后那句 rm -rf $TMP_DIR 会因为它
+# 还挂着而删不净，留下一个空目录加一个挂载点。
+cleanup() { umount_esp; umount_efivars; }
+trap cleanup EXIT
 need_mounted() {   # $1 = ro|rw
     local r; r=$(mount_esp "${1:-ro}")
     [ "$r" = OK ] || die "挂不上 ESP，或它上面没有 loader/entries/*.conf（返回：$r）"
@@ -369,6 +391,16 @@ fi
 ACTION=${ACTION:---install}
 # ── --boot / --unboot ─────────────────────────────────────────────────────
 if [ "$ACTION" = --boot ] || [ "$ACTION" = --unboot ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+        step "演练"
+        if [ "$ACTION" = --boot ]; then
+            say "会把 LoaderEntryOneShot 设成 $ENTRY_ID.conf（只有下一次启动走它）"
+        else
+            say "会清掉 LoaderEntryOneShot"
+        fi
+        say "（演练模式：没有写 EFI 变量，也没有动 ESP）"
+        exit 0
+    fi
     S "mkdir -p $EFI_DIR; mountpoint -q $EFI_DIR || mount -t efivarfs none $EFI_DIR" >/dev/null 2>&1
     Sex "test -d $EFI_DIR" || die "挂不上 efivarfs"
 
@@ -467,6 +499,7 @@ need_mounted ro
 free_kb=$(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'")
 already=$(sha_dev "$ESP_DIR/$RAMDISK_ESP")
 gk3_esp_sha=$(sha_dev "$ESP_DIR/$GK3_ESP")
+entry_now=$(sha_dev "$ESP_DIR/$ENTRY_ESP")
 
 # 只有一条落点，三种状态：
 #   new     不存在 → 新建目录写入
@@ -501,14 +534,25 @@ case "$GK3_MODE" in
 new)   say "2. 新建 EFI/gk3boot/$GK3_VER/ 并写入 gk3boot.efi（Android 用的那份不动，条目仍指它）" ;;
 reuse) say "2. EFI/gk3boot/$GK3_VER/gk3boot.efi 已就位且字节一致，跳过" ;;
 esac
-say "3. 写 $ENTRY_ESP（$(wc -c < "$REPO/.entry-preview.conf" | tr -d ' \n') 字节）"
+if [ "$entry_now" = "$entry_sha" ]; then
+    say "3. $ENTRY_ESP 已是同样的内容（sha256 一致），跳过"
+else
+    say "3. 写 $ENTRY_ESP（$(wc -c < "$REPO/.entry-preview.conf" | tr -d ' \n') 字节）"
+fi
 say "4. 不改 loader.conf 的 default —— 平时开机仍然进 Android"
 say "5. Android 条目（gk3boot-android-*.conf）与它正在用的 gk3boot 一个字节都不动"
 
 # 余量 = ramdisk（若需重写）+ gk3boot（若需新建）+ 条目。ESP 只有 303104 KiB 且与系统共享，
 # 写一半比拒绝写更糟。
 need_kb=64
-[ "$already" = "$want" ] || need_kb=$(( (size + 1023) / 1024 + 64 ))
+if [ "$already" != "$want" ]; then
+    if [ -n "$already" ]; then
+        # 换已有文件：先写 .new 再改名，峰值需要能同时装下新旧两份
+        need_kb=$(( (2 * size + 1023) / 1024 + 64 ))
+    else
+        need_kb=$(( (size + 1023) / 1024 + 64 ))
+    fi
+fi
 [ "$GK3_MODE" = new ] && need_kb=$(( need_kb + 160 ))
 step "ESP 空间"
 say "需要 ${need_kb} KiB，剩余 ${free_kb:-0} KiB"
@@ -546,11 +590,8 @@ if do_write; then
         say "设备侧 sha256 一致"
         need_mounted rw
         Sex "mkdir -p $ESP_DIR/fox" || die "建不出 $ESP_DIR/fox"
-        Sex "cp $TMP_DIR/ramdisk.img '$ESP_DIR/$RAMDISK_ESP'" || die "写 ESP 失败（空间？）"
-        S "sync"
-        got=$(sha_dev "$ESP_DIR/$RAMDISK_ESP")
-        [ "$got" = "$want" ] || die "写进 ESP 后 sha256 是 $got，期望 $want —— 没写对"
-        say "已写入，回读 sha256 一致"
+        install_file "$TMP_DIR/ramdisk.img" "$ESP_DIR/$RAMDISK_ESP" "$want" "$RAMDISK_ESP"
+        say "已写入（先写 .new 再换名），回读 sha256 一致"
     fi
 
     # ── gk3boot ──
@@ -564,29 +605,27 @@ if do_write; then
         got=$(sha_dev "$TMP_DIR/gk3boot.efi")
         [ "$got" = "$gk3_want" ] || die "gk3boot.efi 推到设备后 sha256 变了（$got）"
         Sex "mkdir -p '$ESP_DIR/EFI/gk3boot/$GK3_VER'" || die "建不出 EFI/gk3boot/$GK3_VER"
-        Sex "cp $TMP_DIR/gk3boot.efi '$ESP_DIR/$GK3_ESP'" || die "写 gk3boot.efi 失败"
-        S "sync"
-        got=$(sha_dev "$ESP_DIR/$GK3_ESP")
-        [ "$got" = "$gk3_want" ] || die "写进 ESP 后 gk3boot.efi sha256 是 $got，期望 $gk3_want"
-        say "已写入，回读 sha256 一致"
+        install_file "$TMP_DIR/gk3boot.efi" "$ESP_DIR/$GK3_ESP" "$gk3_want" "EFI/gk3boot/$GK3_VER/gk3boot.efi"
+        say "已写入（先写 .new 再换名），回读 sha256 一致"
     fi
 
     # ── 条目 ──
     step "条目"
-    push_to "$REPO/.entry-preview.conf" "$TMP_DIR/new.conf"
-    need_mounted rw
-    Sex "cp $TMP_DIR/new.conf '$ESP_DIR/$ENTRY_ESP'" || die "写条目失败"
-    S "sync"
-    got=$(sha_dev "$ESP_DIR/$ENTRY_ESP")
-    [ "$got" = "$entry_sha" ] || die "条目写进去后 sha256 是 $got，期望 $entry_sha"
-    say "已写入，回读 sha256 一致"
+    if [ "$entry_now" = "$entry_sha" ]; then
+        say "内容没变（sha256 一致），跳过"
+    else
+        push_to "$REPO/.entry-preview.conf" "$TMP_DIR/new.conf"
+        need_mounted rw
+        install_file "$TMP_DIR/new.conf" "$ESP_DIR/$ENTRY_ESP" "$entry_sha" "$ENTRY_ESP"
+        say "已写入（先写 .new 再换名），回读 sha256 一致"
+    fi
 
     step "ESP 上现在的状态"
     S "sed 's/^/  /' $ESP_DIR/$ENTRY_ESP
        for f in $ESP_DIR/$RAMDISK_ESP $ESP_DIR/$GK3_ESP; do
          [ -f \$f ] && ls -l \$f | awk '{printf \"  %s  %s 字节\\n\", \$NF, \$5}'
        done; true"
-    say "ESP 剩余 $(S "df -k /mnt/gaokun3_fox | tail -1 | awk '{print \$4}'") KiB"
+    say "ESP 剩余 $(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'") KiB"
     S "rm -rf $TMP_DIR" >/dev/null 2>&1
 fi
 
