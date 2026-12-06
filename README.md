@@ -88,16 +88,31 @@ dm 设备比 ext4 超级块声明的块数短，内核回 `bad geometry: block c
 
 没有安卓时状态段会直说「没有检测到可用的安卓系统：<原因>」，菜单里的安装项标成不可用。
 
-### 先取成品
+### 下载与解压
 
-ramdisk 有 23.5 MiB，没有放进 git（每次 clone 都拉一遍不值）。第一次用要先下载：
+到 [Releases](https://github.com/SZTMBABY/gaokun3-fox/releases) 下载一个 **zip**，解压即可，不用再放任何文件：
 
-1. 打开 [Releases](https://github.com/SZTMBABY/gaokun3-fox/releases)，下载
-   `orangefox-gaokun3.ramdisk.img` 和 `orangefox-gaokun3.ramdisk.img.sha256`
-2. 放进本仓库的 `ramdisk/` 目录，文件名保持原样
+```
+gaokun3-fox-v0.3.0.zip
+└─ gaokun3-fox/
+   ├─ deploy.cmd        ← Windows 双击这个
+   ├─ deploy.sh         ← Linux / macOS 用这个
+   ├─ README.md
+   ├─ gk3boot/
+   │  ├─ gk3boot.efi        144,499 B
+   │  ├─ VERSION           0.3.0
+   │  └─ README.md
+   └─ ramdisk/
+      ├─ orangefox-gaokun3.ramdisk.img          24,683,770 B
+      ├─ orangefox-gaokun3.ramdisk.img.sha256
+      └─ README.md
+```
 
-`gk3boot.efi` 已经在仓库里（`gk3boot/`），不用另外下载。
-细节见 [`ramdisk/README.md`](ramdisk/README.md)。
+两个镜像都在包里：`ramdisk/` 里是 OrangeFox 本体，`gk3boot/` 里是驱动它启动的那个 EFI。
+解压后**就地运行**即可，不要单独把这些文件挪到别处。
+
+> 从源码 clone 的人：仓库不跟踪 23.5 MiB 的 ramdisk，需要自己按
+> [`ramdisk/README.md`](ramdisk/README.md) 把它放回 `ramdisk/`，否则安装会提示缺文件。
 
 ### 装
 
@@ -348,7 +363,7 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 | 提示「挂不上 ESP，或这个分区上没有 `loader/` 目录」 | 挂到的不是 ESP，或者 ESP 被整盘清过 | 手动 `adb shell` 挂 `/dev/block/by-name/EFI_system_partition` 看一眼 |
 | 看不到设备 | 没允许 USB 调试 | 设备上点允许；`adb devices` 检查 |
 | 提示需要 root | `adb shell` 降成了 shell 用户 | 在设备上给 adb 授权 su |
-| 提示没有 ramdisk | 没下成品 | 按「先取成品」从 Releases 下载放回 `ramdisk/` |
+| 提示没有 ramdisk | 用了 clone 的源码而不是发布包 | 按「下载与解压」用整个 zip，或把 ramdisk 放回 `ramdisk/` |
 | 提示「ESP 上的 gk3boot 与仓库这份不一致」 | 同一个版本目录里被放过别的二进制 | 先弄清是谁放的；确认可弃后再手工移走，重跑安装 |
 | 选了 OrangeFox 开机黑屏 | gk3boot 或 ramdisk 有问题 | 长按电源 15 秒硬关机，正常开机；然后 `--remove` |
 | 开机菜单里没有这一项 | 条目没写成功 | `--status` 看条目在不在；不在就重跑 `--install` |
