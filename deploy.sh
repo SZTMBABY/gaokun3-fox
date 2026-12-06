@@ -1,39 +1,53 @@
 #!/usr/bin/env bash
 #
-# 把 OrangeFox ramdisk 铺到华为 MateBook E Go（gaokun3）的 ESP，并生成一个独立的
+# 把 OrangeFox ramdisk 铺到华为 MateBook E Go（gaokun3）的 ESP，并写一个由 gk3boot 加载的
 # systemd-boot 条目。铺完不会重启，也不改 loader.conf 的 default。
 #
-#   bash deploy.sh              铺设（会先列出要做什么并等确认；--yes 跳过）
-#   bash deploy.sh --status     只读：现在铺了什么、还剩多少空间、下次启动走哪
-#   bash deploy.sh --remove     撤掉本仓库铺的条目与 ramdisk
+#   bash deploy.sh              铺设（先列清单并等确认；--yes 跳过）
+#   bash deploy.sh --status     只读：现在铺了什么、剩多少空间、下一次启动走哪
+#   bash deploy.sh --remove     撤掉本仓库铺的东西（含旧版铺过的路径）
 #   bash deploy.sh --boot       把【下一次】启动设为 OrangeFox（写 EFI 变量，不重启）
 #   bash deploy.sh --unboot     撤销上一次 --boot
-#   bash deploy.sh --dry-run    演练：全部走一遍但不写 ESP（条目内容照样生成并打印）
+#   bash deploy.sh --dry-run    演练：全部走一遍但不写 ESP
 #
-# 为什么要这么绕：本机是 UEFI + systemd-boot，没有 recovery 分区，也没有 fastboot。
-# recovery 只能靠「同一个内核 + 换一个 ramdisk」实现，所以只能往 ESP 写一个 BLS 条目。
-# 改 loader.conf 的 default 会让每次开机都进 recovery，误按一次就得跑回机器旁边按电源键；
-# 因此默认只写条目、不动 default，临时切换靠 EFI 变量 LoaderEntryOneShot（一次性）。
+# ★ 条目走 gk3boot 的 gk3.initrd，而不是「同一个内核 + 换一个 initrd」的普通条目。
+#   普通条目要把内核命令行抄进自己条目里，而 androidboot.slot_suffix 是个字面常量：
+#   OTA 换槽之后没有任何环节会更新它，recovery 于是按过时的槽去读 super 元数据，
+#   非活跃槽的元数据停在补齐之前，dm 设备比 ext4 声明的短，内核回 bad geometry，四卷全挂不上。
+#   gk3.initrd 把槽的决定收回入口：gk3boot 用 BCAB 算出当前槽，注入 slot_suffix，
+#   内核与 DTB 取当前槽的 boot_x（跟着 OTA 走），只有 initrd 换成 ESP 上这一份。
+#   所以本条目里不写 androidboot.*，也不写 linux/devicetree —— 它 chainload gk3boot.efi。
 #
-# ★ 条目从【当前槽的 android 条目】派生，只替换 initrd/title/version/sort-key，
-#   linux 与 devicetree 指向同一个内核与 dtb，options 逐字继承。这不是图省事——
-#   本机 recovery 与 Android 共用内核，任何一处不继承，启动结果就不再说明问题。
+# ★ 因此 gk3boot 是硬依赖，不是可选项：0.3.0 才有 gk3.initrd。本仓库内嵌 0.3.0 的
+#   gk3boot.efi（144 KB，来自 gaokun3-dev/gk3boot 的 release，sha256 已核对），
+#   免得用户为了一个 144 KB 的东西再去第二个仓库下载。
 #
-# ★ 槽目录不是猜的，是从 android 条目的 linux 行反推出来的（dirname）。ESP 上的
-#   目录名是构建机的随机 id，会随安装器重铺变化，写死必错。
-#
-# ★ ESP 与系统共享：脚本只碰自己的三个路径（ramdisk 文件、条目、可选 EFI 变量），
-#   其余条目与 loader.conf 一律不写；写完逐项回读核对。
+# ★ 只碰自己的路径：fox/ramdisk.img、fox/gk3boot.efi（必要时）、loader/entries/gk3boot-fox.conf，
+#   以及可选的 EFI 变量。EFI/gk3boot/ 下 ROM 管的版本目录只读：本脚本写它之前必先比对 sha256，
+#   相同就复用，不同就改用自己那份，绝不覆盖 ROM 管理的引导器。
 set -uo pipefail
 
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-IMG_DIR="$REPO/ramdisk"
-IMG_NAME=orangefox-gaokun3.ramdisk.img
-SIDECAR_NAME=$IMG_NAME.sha256
+# MSYS（Git for Windows 的 bash）会把看起来像 Unix 绝对路径的参数改写成 Windows 路径，
+# 于是 `adb push 本地 /data/local/tmp/x` 会被改成 `本地 C:/Program Files/Git/data/...`。
+# 设备侧路径必须原样传给 adb，所以关掉这层改写。
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*'
 
-# 条目名固定 `fox`，与上游 gaokun3-ota-postinstall.sh 自动铺的 `recovery-<slot>.conf`
-# 不冲突：那边是 OTA 之后铺的 AOSP recovery，这边是手动铺的 OrangeFox，互不覆盖。
-ENTRY_ID=gaokun3-fox
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+RAMDISK_LOCAL="$REPO/ramdisk/orangefox-gaokun3.ramdisk.img"
+RAMDISK_SHA_LOCAL="$RAMDISK_LOCAL.sha256"
+GK3_LOCAL="$REPO/gk3boot/gk3boot.efi"
+GK3_VER_FILE="$REPO/gk3boot/VERSION"
+
+# ESP 上的路径（一律 ESP 根相对，不带前导斜杠；条目里的 efi/options 才带）
+RAMDISK_ESP=fox/ramdisk.img
+GK3_PRIVATE_ESP=fox/gk3boot.efi
+ENTRY_ESP=loader/entries/gk3boot-fox.conf
+ENTRY_ID=gk3boot-fox
+
+# 旧版（2026-11-30 那版）铺过的东西，--remove 与 --status 一并认
+LEGACY_ENTRY_PREFIX=gaokun3-fox
+LEGACY_IMG=orangefox-gaokun3.ramdisk.img
 
 ESP_DIR=/mnt/gaokun3_fox                 # 设备上的临时挂载点
 TMP_DIR=/data/local/tmp/gaokun3-fox
@@ -44,15 +58,17 @@ VAR=LoaderEntryOneShot-$GUID
 ACTION=--deploy
 ASSUME_YES=0
 DRY_RUN=0
+GK3_VER=""
 for a in "$@"; do
     case "$a" in
     --status|--remove|--boot|--unboot) ACTION=$a ;;
     --yes|-y) ASSUME_YES=1 ;;
     --dry-run) DRY_RUN=1 ASSUME_YES=1 ;;
-    -h|--help) sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help) sed -n '3,27p' "${BASH_SOURCE[0]}" | sed 's/^# \?//'; exit 0 ;;
     *) echo "✗ 不认识的参数：$a（--help 看用法）" >&2; exit 2 ;;
     esac
 done
+[ -f "$GK3_VER_FILE" ] && GK3_VER=$(tr -d ' \r\n' < "$GK3_VER_FILE")
 
 say()  { echo "  $*"; }
 step() { echo; echo "── $* ──"; }
@@ -130,40 +146,79 @@ need_mounted() {   # $1 = ro|rw
     [ "$r" = OK ] || die "挂不上 ESP，或它上面没有 loader/entries/*.conf（返回：$r）"
 }
 
-# 从当前槽的 android 条目里取 linux 路径，再取 dirname 作为槽目录。
-# 这样目录名（构建机的随机 id）与槽都不写死。
-# ★ 条目里的 linux 是【ESP 根】的相对绝对路径（以 / 开头），不是设备上的绝对路径；
-#   要拼到挂载点下面才能用，直接 ${p%/*} 会得到 /73190ec.../... 这种设备上不存在的路径。
-resolve_layout() {
-    need_mounted ro
-    entry_src=$(S "ls $ESP_DIR/loader/entries/ 2>/dev/null | grep -m1 -- '-android-${SLOT#_}\.conf\$'")
-    [ -n "$entry_src" ] || die "ESP 上找不到当前槽的 android 条目（*-android-${SLOT#_}.conf）"
-    linux_path=$(S "awk '/^linux[ \\t]/{print \$2}' $ESP_DIR/loader/entries/$entry_src")
-    [ -n "$linux_path" ] || die "条目 $entry_src 里没有 linux 行"
-    # linux_path 形如 /<id>/android/slot_b/Image → 槽目录 = $ESP_DIR/<id>/android/slot_b
-    slot_rel=${linux_path%/*}          # /<id>/android/slot_b
-    slot_rel=${slot_rel#/}             # <id>/android/slot_b
-    slot_dir=$ESP_DIR/$slot_rel
-    Sex "test -d '$slot_dir'" || die "条目指向的槽目录 $slot_dir 不存在（ESP 挂载点 $ESP_DIR）"
+# 设备侧 sha256（toybox 有 sha256sum；没有就返回空，由调用方决定要不要紧）
+sha_dev() { S "sha256sum '$1' 2>/dev/null | cut -d' ' -f1"; }
+sha_local() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+human() { awk -v b="$1" 'BEGIN{printf "%.2f MiB", b/1048576}'; }
+
+# 本地成品是否就位、校验是否通过。--status 不要求它们存在。
+check_local() {
+    [ -f "$RAMDISK_LOCAL" ] || die "没有 $RAMDISK_LOCAL —— 按 README「先取成品」一节从 Releases 取回来放进 ramdisk/"
+    [ -f "$GK3_LOCAL" ] || die "没有 $GK3_LOCAL —— 这个文件本该随仓库一起，检查 clone 是否完整"
+    [ -f "$GK3_VER_FILE" ] || die "没有 $GK3_VER_FILE（里面是 gk3boot 版本号，如 0.3.0）"
+    GK3_VER=$(tr -d ' \r\n' < "$GK3_VER_FILE")
+    [ -n "$GK3_VER" ] || die "$GK3_VER_FILE 是空的"
+}
+
+# ── 条目的唯一生成点 ──────────────────────────────────────────────────────
+# 生成到本地文件，再推送覆盖 —— 演练与实写走同一段逻辑，演练因此也能验出写错。
+# 字段顺序与 gk3boot 自己写的条目一致（title/version/sort-key/efi/options），
+# options 只有 gk3.dispatch=1 与 gk3.initrd=，不含任何 androidboot.*。
+make_entry() {   # $1 = 输出文件；$2 = efi 路径（带前导斜杠）
+    {
+        printf 'title      OrangeFox (gaokun3)\n'
+        printf 'version    gk3boot-%s\n' "$GK3_VER"
+        printf 'sort-key   0gk3fox\n'
+        printf 'efi        %s\n' "$2"
+        printf 'options    gk3.dispatch=1 gk3.initrd=%s\n' "$RAMDISK_ESP"
+    } > "$1"
 }
 
 # ── --status ──────────────────────────────────────────────────────────────
 if [ "$ACTION" = --status ]; then
     step "设备"
     say "序列号 $SER　槽 $SLOT　内核 $(S 'uname -r')"
-    resolve_layout
-    say "槽目录 $slot_dir"
-    say "派生源 $entry_src"
+    need_mounted ro
     step "ESP 空间"
     S "df -k $ESP_DIR | tail -1 | awk '{printf \"  共 %d MiB，已用 %d MiB，剩 %d MiB（%s）\\n\", \$2/1024, \$3/1024, \$4/1024, \$5}'"
-    step "本仓库铺的东西"
-    S "for f in $ESP_DIR/loader/entries/$ENTRY_ID-*.conf; do [ -f \"\$f\" ] && { echo \"  \$f\"; sed 's/^/    /' \"\$f\"; }; done
-       for f in $ESP_DIR/*/android/slot*/$IMG_NAME; do [ -f \"\$f\" ] && ls -l \"\$f\" | sed 's/^/  /'; done
-       true"
-    Sex "test -f '$slot_dir/$IMG_NAME'" || say "（当前槽还没有 $IMG_NAME）"
-    step "所有条目"
-    S "ls $ESP_DIR/loader/entries/ | sed 's/^/  /'
-       echo; echo '  ── loader.conf ──'; sed 's/^/  /' $ESP_DIR/loader/loader.conf"
+    step "条目"
+    if Sex "test -f '$ESP_DIR/$ENTRY_ESP'"; then
+        say "$ENTRY_ESP（$(S "wc -c < $ESP_DIR/$ENTRY_ESP" | tr -d ' ') 字节，sha256 $(sha_dev "$ESP_DIR/$ENTRY_ESP")）"
+        S "sed 's/^/    /' $ESP_DIR/$ENTRY_ESP"
+        # 条目里 efi 指向哪一份 gk3boot，就在 ESP 上核哪一份
+        cur_efi=$(S "awk '/^efi[ \\t]/{print \$2}' $ESP_DIR/$ENTRY_ESP")
+        if [ -n "$cur_efi" ]; then
+            say "gk3boot：$cur_efi"
+            if [ -f "$GK3_LOCAL" ] && [ -n "$GK3_VER" ]; then
+                if [ "$(sha_dev "$ESP_DIR$cur_efi")" = "$(sha_local "$GK3_LOCAL")" ]; then
+                    say "  与仓库内嵌的 $GK3_VER 字节一致"
+                else
+                    say "  与仓库内嵌的 $GK3_VER 不一致（ESP 上那份不是本仓库内嵌的这一版）"
+                fi
+            else
+                say "  仓库里没有内嵌的 gk3boot（gk3boot/ 目录不完整）"
+            fi
+        fi
+    else
+        say "没有 $ENTRY_ESP —— 还没铺过，或已经被 --remove 撤掉"
+    fi
+    step "本仓库铺的文件"
+    for p in "$RAMDISK_ESP" "$GK3_PRIVATE_ESP"; do
+        if Sex "test -f '$ESP_DIR/$p'"; then
+            say "$p  $(S "wc -c < $ESP_DIR/$p" | tr -d ' ') 字节  sha256 $(sha_dev "$ESP_DIR/$p")"
+        else
+            say "$p  不存在"
+        fi
+    done
+    step "ESP 上的 gk3boot 版本目录"
+    S "for d in $ESP_DIR/EFI/gk3boot/*/; do [ -d \"\$d\" ] && echo \"  \$(basename \"\$d\")\"; done; true"
+    step "旧版残留"
+    old=$(S "ls $ESP_DIR/loader/entries/${LEGACY_ENTRY_PREFIX}-*.conf 2>/dev/null | sed 's|.*/|  |'; ls $ESP_DIR/*/android/slot*/$LEGACY_IMG 2>/dev/null | sed 's|.*/|  |'; true")
+    [ -n "$old" ] && echo "$old" || say "（无）"
     step "下一次启动"
     S "mkdir -p $EFI_DIR; mountpoint -q $EFI_DIR || mount -t efivarfs none $EFI_DIR 2>/dev/null
        if [ -f $EFI_DIR/$VAR ]; then
@@ -185,12 +240,12 @@ if [ "$ACTION" = --boot ] || [ "$ACTION" = --unboot ]; then
         exit 0
     fi
 
-    # 条目必须已存在：OneShot 指向不存在的条目时 systemd-boot 会忽略它并静默回落到
-    # default，表现成「设了没生效」，比直接报错难查得多。
-    entry="$ENTRY_ID-${SLOT#_}.conf"
-    resolve_layout
-    Sex "test -f '$ESP_DIR/loader/entries/$entry'" || die "ESP 上没有 $entry —— 先跑一次 bash deploy.sh"
-    Sex "test -f '$slot_dir/$IMG_NAME'" || die "文件 $slot_dir/$IMG_NAME 不在了 —— 条目会起不来，先重新跑 deploy.sh"
+    # 条目必须已存在，且它要加载的文件也要在：OneShot 指向不存在的条目时 systemd-boot 会
+    # 静默回落到 default，表现成「设了没生效」，比直接报错难查得多。
+    entry="$ENTRY_ID.conf"
+    need_mounted ro
+    Sex "test -f '$ESP_DIR/$ENTRY_ESP'" || die "ESP 上没有 $ENTRY_ESP —— 先跑一次 bash deploy.sh"
+    Sex "test -f '$ESP_DIR/$RAMDISK_ESP'" || die "$RAMDISK_ESP 不在了 —— 条目会起不来，先重新跑 deploy.sh"
     umount_esp
 
     # 格式 = 4 字节属性（NV|BS|RT = 0x07，小端）+ 条目名的 UTF-16LE + 双字节 NUL。
@@ -211,163 +266,167 @@ fi
 
 # ── --remove ──────────────────────────────────────────────────────────────
 if [ "$ACTION" = --remove ]; then
-    resolve_layout
-    S "mountpoint -q $ESP_DIR && umount $ESP_DIR; mount -t vfat -o rw $ESP_DEV $ESP_DIR" >/dev/null 2>&1
+    need_mounted rw
     step "删除"
-    S "for s in a b; do f=$ESP_DIR/loader/entries/$ENTRY_ID-\$s.conf; [ -f \$f ] && { rm -f \$f; echo \"  删 \$f\"; }; done
-       for f in $ESP_DIR/*/android/slot*/$IMG_NAME; do [ -f \"\$f\" ] && { rm -f \"\$f\"; echo \"  删 \$f\"; }; done
+    S "for f in $ESP_DIR/$ENTRY_ESP $ESP_DIR/$RAMDISK_ESP $ESP_DIR/$GK3_PRIVATE_ESP; do
+         [ -f \$f ] && { rm -f \$f; echo \"  删 \$f\"; }
+       done
+       for f in $ESP_DIR/loader/entries/${LEGACY_ENTRY_PREFIX}-*.conf $ESP_DIR/*/android/slot*/$LEGACY_IMG; do
+         [ -f \$f ] && { rm -f \$f; echo \"  删（旧版）\$f\"; }
+       done
+       rmdir $ESP_DIR/fox 2>/dev/null && echo \"  删空目录 $ESP_DIR/fox\"
        sync; true"
     step "复核"
-    S "n=\$(ls $ESP_DIR/loader/entries/$ENTRY_ID-*.conf 2>/dev/null | wc -l); echo \"  剩余 $ENTRY_ID 条目：\$n\"
+    S "n=\$(ls $ESP_DIR/$ENTRY_ESP 2>/dev/null | wc -l); echo \"  剩余条目：\$n\"
        df -k $ESP_DIR | tail -1 | awk '{printf \"  剩 %d MiB\\n\", \$4/1024}'"
-    echo "✓ 已撤销（loader.conf 与其它条目都没动）"
+    echo "✓ 已撤销（loader.conf、其它条目、EFI/gk3boot/ 下的引导器都没动）"
     exit 0
 fi
 
 # ── --deploy ──────────────────────────────────────────────────────────────
-IMG=$IMG_DIR/$IMG_NAME
-SIDECAR=$IMG_DIR/$SIDECAR_NAME
-[ -f "$IMG" ] || die "没有 $IMG —— 按 README「先取成品」一节从 Releases 取回来放到 ramdisk/"
-[ -f "$SIDECAR" ] || die "没有 $SIDECAR（校验用）"
+check_local
+size=$(wc -c < "$RAMDISK_LOCAL" | tr -d ' \n')
+want=$(sha_local "$RAMDISK_LOCAL")
+[ -n "$want" ] || die "本机没有 sha256sum/shasum，算不出校验值（Git for Windows 自带）"
 
-step "校验成品"
-# 先验 sha256 再动 ESP：铺错东西的代价是重启后进不去系统，而这时机器是黑盒。
-want=$(awk 'NR==1{print $1}' "$SIDECAR")
-got=""
-if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$IMG" | awk '{print $1}')
-elif command -v shasum >/dev/null 2>&1; then
-    got=$(shasum -a 256 "$IMG" | awk '{print $1}')
-fi
-if [ -n "$got" ]; then
-    [ "$want" = "$got" ] || die "sha256 不符：期望 $want，实际 $got —— 文件损坏或没下全，别铺"
-    say "sha256 与伴随文件一致"
+step "校验仓库里的成品"
+if [ -f "$RAMDISK_SHA_LOCAL" ]; then
+    side=$(awk 'NR==1{print $1}' "$RAMDISK_SHA_LOCAL")
+    [ "$side" = "$want" ] || die "ramdisk 的 sha256 与伴随文件不符：期望 $side，实际 $want —— 文件损坏或没下全"
+    say "ramdisk  sha256 $want（与伴随文件一致）"
 else
-    say "本机没有 sha256sum/shasum，跳过校验（Git for Windows 自带）"
+    say "ramdisk  sha256 $want（没有伴随文件，跳过比对）"
 fi
-size=$(wc -c < "$IMG" | tr -d ' \n')
-say "大小 $(awk -v b="$size" 'BEGIN{printf "%.2f MiB", b/1048576}')（$size 字节）"
+say "ramdisk  $(human "$size")（$size 字节）"
+gk3_want=$(sha_local "$GK3_LOCAL")
+say "gk3boot  $GK3_VER  $(wc -c < "$GK3_LOCAL" | tr -d ' \n') 字节  sha256 $gk3_want"
 
 step "设备"
 say "序列号 $SER　槽 $SLOT　内核 $(S 'uname -r')"
 
-resolve_layout
-say "槽目录 $slot_dir"
-say "派生源 loader/entries/$entry_src"
-
-step "ESP 空间"
-# 余量 = ramdisk + 一个条目的空间。ESP 只有 303104 KiB 且与系统共享，写一半比拒绝写更糟。
-need_kb=$(( (size + 1023) / 1024 + 64 ))
+need_mounted ro
 free_kb=$(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'")
-say "需要 ${need_kb} KiB，剩余 ${free_kb} KiB"
-[ "${free_kb:-0}" -ge "$need_kb" ] || die "ESP 空间不够：需要 ${need_kb} KiB，只剩 ${free_kb} KiB"
+already=$(sha_dev "$ESP_DIR/$RAMDISK_ESP")
+
+# 决定用哪一份 gk3boot：
+#   1) ESP 上已经有 ROM 装的同一版本、且字节与仓库内嵌的一致 → 直接复用，不写 EFI/gk3boot/
+#   2) 否则写一份自己的 fox/gk3boot.efi，条目指向它 —— 不碰 ROM 管理的引导器
+shared="EFI/gk3boot/$GK3_VER/gk3boot.efi"
+shared_sha=$(sha_dev "$ESP_DIR/$shared")
+if [ -n "$shared_sha" ] && [ "$shared_sha" = "$gk3_want" ]; then
+    EFI_PATH="/$shared"
+    gk3_plan="复用 ESP 上 ROM 装的 $GK3_VER（sha256 与仓库内嵌的一致，不写 EFI/gk3boot/）"
+else
+    EFI_PATH="/$GK3_PRIVATE_ESP"
+    gk3_plan="写自己的 $GK3_PRIVATE_ESP（条目指向它，不动 EFI/gk3boot/）"
+fi
+make_entry "$REPO/.entry-preview.conf" "$EFI_PATH"
+entry_sha=$(sha_local "$REPO/.entry-preview.conf")
 
 step "将要做的事"
-say "1. 写 $slot_dir/$IMG_NAME"
-say "2. 写 loader/entries/$ENTRY_ID-${SLOT#_}.conf（从 $entry_src 派生，只换 initrd/title/version/sort-key，并把 selinux 改成 permissive）"
-say "3. 不改 loader.conf 的 default —— 平时开机仍然进 Android"
+if [ "$already" = "$want" ]; then
+    say "1. $RAMDISK_ESP 已是最新（sha256 一致），跳过写入"
+else
+    say "1. 写 $RAMDISK_ESP（$(human "$size")）"
+fi
+say "2. gk3boot：$gk3_plan"
+say "3. 写 $ENTRY_ESP（$(wc -c < "$REPO/.entry-preview.conf" | tr -d ' \n') 字节）"
+say "4. 不改 loader.conf 的 default —— 平时开机仍然进 Android"
+
+# 余量 = ramdisk（若需重写）+ 条目。ESP 只有 303104 KiB 且与系统共享，写一半比拒绝写更糟。
+need_kb=64
+[ "$already" = "$want" ] || need_kb=$(( (size + 1023) / 1024 + 64 ))
+step "ESP 空间"
+say "需要 ${need_kb} KiB，剩余 ${free_kb:-0} KiB"
+[ "${free_kb:-0}" -ge "$need_kb" ] || die "ESP 空间不够：需要 ${need_kb} KiB，只剩 ${free_kb} KiB"
+
+step "将要写入的条目"
+say "sha256 $entry_sha"
+sed 's/^/  /' "$REPO/.entry-preview.conf"
 
 if [ "$ASSUME_YES" = 0 ]; then
     printf '\n继续？这是对设备 ESP 的持久改动。[y/N] '
     ans=""
     read -r ans 2>/dev/null || ans=""
-    case "$ans" in y|Y|yes|YES) ;; *) echo "已取消，什么都没写"; exit 1 ;; esac
+    case "$ans" in y|Y|yes|YES) ;; *) echo "已取消，什么都没写"; rm -f "$REPO/.entry-preview.conf"; exit 1 ;; esac
 fi
 
 do_write() { [ "$DRY_RUN" = 1 ] && return 1; return 0; }
 
-step "推送"
-# 先推到 /data 再写 ESP：ESP 是 FAT，直接 push 期间设备若重启会留下半个文件；
-# /data 上留残片无害，复核过再往 ESP 拷。
 if do_write; then
     Sex "mkdir -p $TMP_DIR" || die "建不出 $TMP_DIR"
-    "$ADB" -s "$SER" push "$IMG" "$TMP_DIR/$IMG_NAME" >/dev/null 2>&1 || die "adb push 失败"
-    if [ -n "$got" ]; then
-        dev_got=$(S "sha256sum $TMP_DIR/$IMG_NAME 2>/dev/null | awk '{print \$1}'")
-        [ -n "$dev_got" ] || dev_got=$(S "toybox sha256sum $TMP_DIR/$IMG_NAME 2>/dev/null | awk '{print \$1}'")
-        if [ -n "$dev_got" ]; then
-            [ "$dev_got" = "$want" ] || die "推到设备后 sha256 变了（$dev_got）—— 传输有问题，别继续"
-            say "设备侧 sha256 一致"
-        else
-            say "设备上没有 sha256sum，跳过这一次复核"
-        fi
+
+    # ── ramdisk ──
+    if [ "$already" = "$want" ]; then
+        step "ramdisk"
+        say "已是最新，跳过"
+    else
+        step "ramdisk"
+        # 先推到 /data 再写 ESP：ESP 是 FAT，直接 push 期间设备若重启会留下半个文件；
+        # /data 上留残片无害，复核过再往 ESP 拷。
+        "$ADB" -s "$SER" push "$RAMDISK_LOCAL" "$TMP_DIR/ramdisk.img" >/dev/null 2>&1 || die "adb push 失败"
+        dev_got=$(sha_dev "$TMP_DIR/ramdisk.img")
+        [ -n "$dev_got" ] || die "设备上算不出 sha256，无法复核传输"
+        [ "$dev_got" = "$want" ] || die "推到设备后 sha256 变了（$dev_got）—— 传输有问题，别继续"
+        say "设备侧 sha256 一致"
+        need_mounted rw
+        Sex "mkdir -p $ESP_DIR/fox" || die "建不出 $ESP_DIR/fox"
+        Sex "cp $TMP_DIR/ramdisk.img '$ESP_DIR/$RAMDISK_ESP'" || die "写 ESP 失败（空间？）"
+        S "sync"
+        got=$(sha_dev "$ESP_DIR/$RAMDISK_ESP")
+        [ "$got" = "$want" ] || die "写进 ESP 后 sha256 是 $got，期望 $want —— 没写对"
+        say "已写入，回读 sha256 一致"
     fi
 
+    # ── gk3boot（只在需要自己那份时才写）──
+    if [ "$EFI_PATH" = "/$GK3_PRIVATE_ESP" ]; then
+        step "gk3boot"
+        cur=$(sha_dev "$ESP_DIR/$GK3_PRIVATE_ESP")
+        if [ "$cur" = "$gk3_want" ]; then
+            say "$GK3_PRIVATE_ESP 已是最新，跳过"
+        else
+            "$ADB" -s "$SER" push "$GK3_LOCAL" "$TMP_DIR/gk3boot.efi" >/dev/null 2>&1 || die "adb push gk3boot.efi 失败"
+            got=$(sha_dev "$TMP_DIR/gk3boot.efi")
+            [ "$got" = "$gk3_want" ] || die "gk3boot.efi 推到设备后 sha256 变了（$got）"
+            need_mounted rw
+            Sex "mkdir -p $ESP_DIR/fox" || die "建不出 $ESP_DIR/fox"
+            Sex "cp $TMP_DIR/gk3boot.efi '$ESP_DIR/$GK3_PRIVATE_ESP'" || die "写 gk3boot.efi 失败"
+            S "sync"
+            got=$(sha_dev "$ESP_DIR/$GK3_PRIVATE_ESP")
+            [ "$got" = "$gk3_want" ] || die "写进 ESP 后 gk3boot.efi sha256 是 $got，期望 $gk3_want"
+            say "已写入，回读 sha256 一致"
+        fi
+    else
+        step "gk3boot"
+        say "复用 $shared（未写入）"
+    fi
+
+    # ── 条目 ──
+    step "条目"
+    "$ADB" -s "$SER" push "$REPO/.entry-preview.conf" "$TMP_DIR/new.conf" >/dev/null 2>&1 || die "推送条目失败"
     need_mounted rw
-    Sex "cp $TMP_DIR/$IMG_NAME '$slot_dir/$IMG_NAME'" || die "写 ESP 失败（空间？）"
+    Sex "cp $TMP_DIR/new.conf '$ESP_DIR/$ENTRY_ESP'" || die "写条目失败"
     S "sync"
-    say "已写入 ramdisk"
-else
-    say "（演练模式：跳过推送与写入）"
+    got=$(sha_dev "$ESP_DIR/$ENTRY_ESP")
+    [ "$got" = "$entry_sha" ] || die "条目写进去后 sha256 是 $got，期望 $entry_sha"
+    say "已写入，回读 sha256 一致"
+
+    step "ESP 上现在的状态"
+    S "sed 's/^/  /' $ESP_DIR/$ENTRY_ESP
+       for f in $ESP_DIR/$RAMDISK_ESP $ESP_DIR/$GK3_PRIVATE_ESP; do
+         [ -f \$f ] && ls -l \$f | awk '{printf \"  %s  %s 字节\\n\", \$NF, \$5}'
+       done; true"
+    say "ESP 剩余 $(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'") KiB"
+    S "rm -rf $TMP_DIR" >/dev/null 2>&1
 fi
 
-step "生成条目"
-# 逐行派生而不是全文替换：linux/devicetree/options 原样保留，只换 initrd 与三个
-# 元数据字段。用 awk 是因为设备上跑的是 toybox 的 sed，正则方言与 GNU sed 有出入。
-# ★ ESP 挂在【设备】上的 $ESP_DIR，本机看不到；所以先把源条目 cat 回来，本机派生，
-#   再推回去覆盖。演练与实写走的是同一段派生逻辑，演练因此也能验出派生写错。
-LOCAL_SRC="$REPO/.entry-src.conf"
-LOCAL_CONF="$REPO/.entry-preview.conf"
-S "cat '$ESP_DIR/loader/entries/$entry_src'" > "$LOCAL_SRC" || die "读不出源条目 $entry_src"
-[ -s "$LOCAL_SRC" ] || die "源条目 $entry_src 是空的"
-
-# ★ selinux 必须改 permissive：OrangeFox 的 bootable/recovery 自带一套 sepolicy，
-#   与 system/sepolicy 不是同一组域，enforcing 下 recovery 起不来（Android 侧之所以
-#   是 enforcing，是因为那边策略齐）。这一项是从 android 条目继承来的，必须覆盖。
-# ★ title 用 ASCII：条目要经设备 toybox 转手，— 这类字符在 GBK 控制台会变成 ??
-#   而且它只是给人看的菜单文字，没有功能含义。
-awk -v fn="$IMG_NAME" -v slot="$SLOT" -v slotname="${SLOT#_}" '
-     /^initrd[ \t]/   { print "initrd     " d "/" fn; next }
-     /^title[ \t]/    { print "title      OrangeFox 12.1 (gaokun3, slot " slotname ")"; next }
-     /^version[ \t]/  { print "version    gaokun3-fox-" slotname; next }
-     /^sort-key[ \t]/ { print "sort-key   zfox-" slotname; next }
-     /^options[ \t]/  {
-         line = $0
-         if (line ~ /androidboot\.selinux=/) sub(/androidboot\.selinux=[a-z]*/, "androidboot.selinux=permissive", line)
-         else line = line " androidboot.selinux=permissive"
-         print line; next
-     }
-     /^linux[ \t]/    { d=$2; sub(/\/[^\/]*$/, "", d); print; next }
-     { print }
-   ' "$LOCAL_SRC" > "$LOCAL_CONF" || die "生成条目失败"
-
-# 回读核对四件事：还指着内核、initrd 指向刚写的文件、options 没丢、行数没变。
-nl=$(grep -c '^linux' "$LOCAL_CONF")
-ni=$(grep -c "^initrd.*$IMG_NAME$" "$LOCAL_CONF")
-no=$(grep -c '^options' "$LOCAL_CONF")
-ns=$(grep -c . "$LOCAL_SRC")
-nn=$(grep -c . "$LOCAL_CONF")
-[ "$nl" = 1 ] || die "生成出来的条目里 linux 行数不对（$nl）"
-[ "$ni" = 1 ] || die "生成出来的条目 initrd 没指向 $IMG_NAME"
-[ "$no" = 1 ] || die "生成出来的条目丢了 options 行"
-[ "$ns" = "$nn" ] || die "生成条目时行数变了（$ns → $nn），有行被吞或重复"
-say "派生完成，四项核对通过（$nn 行）"
-
-if do_write; then
-    "$ADB" -s "$SER" push "$LOCAL_CONF" "$TMP_DIR/new.conf" >/dev/null 2>&1 || die "推送条目失败"
-    need_mounted rw
-    Sex "cp $TMP_DIR/new.conf '$ESP_DIR/loader/entries/$ENTRY_ID-${SLOT#_}.conf'" || die "写条目失败"
-    S "sync"
-fi
-
-step "回读"
-say "将写入 loader/entries/$ENTRY_ID-${SLOT#_}.conf："
-sed 's/^/  /' "$LOCAL_CONF"
-if do_write; then
-    say "ESP 上的实际内容："
-    S "sed 's/^/  /' '$ESP_DIR/loader/entries/$ENTRY_ID-${SLOT#_}.conf'"
-    S "ls -l '$slot_dir/$IMG_NAME' | sed 's/^/  /'"
-fi
-say "ESP 剩余 $(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'") KiB"
-
-rm -f "$LOCAL_SRC" "$LOCAL_CONF"
-S "rm -rf $TMP_DIR" >/dev/null 2>&1
+rm -f "$REPO/.entry-preview.conf"
 
 echo
 if do_write; then
     echo "✓ 铺好了。loader.conf 没动 —— 平时开机仍然进 Android。"
 else
-    echo "✓ 演练完成，什么都没写。上面就是要生成的条目内容。"
+    echo "✓ 演练完成，什么都没写。上面就是要写入的条目。"
 fi
 echo "  马上进 OrangeFox：bash deploy.sh --boot   然后自己重启（确认现场有人能按电源键）"
 echo "  不想留了：        bash deploy.sh --remove"

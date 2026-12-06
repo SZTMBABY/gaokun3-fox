@@ -8,6 +8,7 @@ rem  部署逻辑只有一份（deploy.sh），Linux / macOS 上直接 bash depl
 rem
 rem  也可以带参数跑：
 rem    deploy.cmd --status      看现在铺了什么（只读，不改设备）
+rem    deploy.cmd --dry-run     演练，打印要写入的条目但不写 ESP
 rem    deploy.cmd --remove      撤掉铺过的东西
 rem    deploy.cmd --boot        下一次启动进 OrangeFox（不重启）
 rem    deploy.cmd --unboot      撤销上一次 --boot

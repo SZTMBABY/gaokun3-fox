@@ -7,7 +7,7 @@ Windows 上双击 `deploy.cmd` 就行。装完之后，下次开机仍然进安�
 
 ---
 
-## 这东西为什么需要「一键部署」
+## 这台机器为什么需要「一键部署」
 
 这台机器没有 recovery 分区，也没有 fastboot。
 
@@ -15,12 +15,43 @@ Windows 上双击 `deploy.cmd` 就行。装完之后，下次开机仍然进安�
 分区表里压根没有 recovery 这一项，装系统时安装器把剩余空间全给了 `userdata`，
 引导链是 UEFI → systemd-boot → 内核，完全不经过 fastboot。
 
-所以 recovery 只能这么做：**内核不变，只换 ramdisk**。同一个 `Image`、同一份
-`gaokun3.dtb`、同一串内核命令行，唯一不同的是加载哪个 ramdisk。加载安卓的 ramdisk
-就是安卓，加载 OrangeFox 的 ramdisk 就是 recovery。
+所以 recovery 只能这么做：**内核不变，只换 ramdisk**——同一个内核、同一份 DTB，
+加载安卓的 ramdisk 就是安卓，加载 OrangeFox 的 ramdisk 就是 recovery。
 
-这个「换 ramdisk」的动作，就是在 ESP（EFI 系统分区）上写一个 systemd-boot 启动条目。
-手工做要十几步，其中三步错了会静默失败——这就是本仓库存在的原因。
+这个「换 ramdisk」的动作就是在 ESP（EFI 系统分区）上写一个 systemd-boot 条目。
+手工做要十几步，其中几步错了会**静默**失败——这就是本仓库存在的原因。
+
+---
+
+## 它是怎么启动的
+
+```
+UEFI → systemd-boot → gk3boot.efi（条目里 efi 行指定的那一个）
+                              ├── 内核与 DTB：取自当前槽的 boot_x
+                              └── initrd：ESP 上的 fox/ramdisk.img
+```
+
+gk3boot 在这一步做三件事：按 BCAB 选出当前槽、把 `androidboot.slot_suffix` 注入内核命令行、
+把 initrd 换成 ESP 上那份。内核跟着 OTA 走，槽位也跟着换槽走。
+
+### 为什么必须经过 gk3boot
+
+recovery 读哪个槽的动态分区元数据，只由 `ro.boot.slot_suffix` 决定
+（`fs_mgr_dm_linear.cpp` 的 `CreateLogicalPartitions()` 按 `fs_mgr_get_slot_suffix()` 选
+metadata slot，传进去的 super 设备名不参与这个决定）。
+
+而「自己写一个 systemd-boot 条目、把内核命令行抄进去」的做法里，`androidboot.slot_suffix`
+是个**字面常量**：OTA 换槽之后没有任何环节会更新它。于是 recovery 按过时的槽去读元数据，
+而 Virtual A/B 只有一份动态分区空间，非活跃槽的元数据停在补齐之前的状态，按它建出来的
+dm 设备比 ext4 超级块声明的块数短，内核回 `bad geometry: block count X exceeds size of device`，
+四个动态分区一个都挂不上。
+
+`gk3.initrd` 把槽的决定收回入口，条目里不再写任何 `androidboot.*`，换槽后自动跟随。
+**这个能力是 gk3boot v0.3.0 才有的**，所以本仓库内嵌了 v0.3.0 的 `gk3boot.efi`
+（见 [`gk3boot/README.md`](gk3boot/README.md)）。
+
+> 顺带一个结论：**「能不能挂载」不是有效的验收标准**。非活跃槽在两种情况下都挂不上，
+> 挂上了也不代表它是旧系统。真正的判据是「换槽之后 recovery 仍然按当前槽挂载」。
 
 ---
 
@@ -35,15 +66,13 @@ Windows 上双击 `deploy.cmd` 就行。装完之后，下次开机仍然进安�
 
 ### 先取成品
 
-ramdisk 有 23.6 MiB，没有放进 git（每次 clone 都拉一遍不值）。第一次用要先下载：
+ramdisk 有 23.5 MiB，没有放进 git（每次 clone 都拉一遍不值）。第一次用要先下载：
 
-1. 打开 [Releases](https://github.com/SZTMBABY/gaokun3-fox/releases)，下载 `orangefox-gaokun3.ramdisk.img` 和
-   `orangefox-gaokun3.ramdisk.img.sha256` 这两个文件
+1. 打开 [Releases](https://github.com/SZTMBABY/gaokun3-fox/releases)，下载
+   `orangefox-gaokun3.ramdisk.img` 和 `orangefox-gaokun3.ramdisk.img.sha256`
 2. 放进本仓库的 `ramdisk/` 目录，文件名保持原样
 
-检测是否就位：`deploy.cmd --status` 不需要这两个文件，`deploy.cmd --dry-run` 会顺手校验 sha256，
-校验不过就不往下走。
-
+`gk3boot.efi` 已经在仓库里（`gk3boot/`），不用另外下载。
 细节见 [`ramdisk/README.md`](ramdisk/README.md)。
 
 ### 装
@@ -57,6 +86,7 @@ ramdisk 有 23.6 MiB，没有放进 git（每次 clone 都拉一遍不值）。�
 ```
 deploy.cmd            装（会先列清单等你确认）
 deploy.cmd --status   只读，看现在装了什么、还剩多少空间
+deploy.cmd --dry-run  演练，把条目内容打出来但不写 ESP
 deploy.cmd --remove   卸载
 deploy.cmd --boot     把「下一次」启动设为 OrangeFox（不重启）
 deploy.cmd --unboot   撤销上面那个设置
@@ -74,7 +104,8 @@ Linux / macOS / Git Bash 里把 `deploy.cmd` 换成 `bash deploy.sh`，参数一
 deploy.cmd --boot
 ```
 
-然后重启。这一次开机走 recovery，之后自动回到安卓。
+然后重启。这一次开机走 recovery，之后自动回到安卓。也可以不设 OneShot，直接在开机菜单里
+选 `OrangeFox (gaokun3)` 那一项——它一直排在菜单里。
 
 **重启前请确认机器旁边有人能按电源键。** 如果 OrangeFox 在你的这版内核上起不来，
 屏幕会黑着或卡住，只能长按电源 15 秒硬关机。
@@ -99,92 +130,94 @@ deploy.cmd --boot
 
 `--deploy` 会：
 
-1. 校验 `ramdisk/orangefox-gaokun3.ramdisk.img` 的 sha256
-2. 找到设备、读出当前槽（`_a` 或 `_b`）
-3. 挂上 ESP，检查剩余空间够不够（不够就停，不写半个文件）
-4. 把 ramdisk 先推到 `/data`，复核 sha256，再拷进 ESP 的槽目录
-5. 从**当前槽的 `-android-<slot>.conf` 派生**一个新条目，只替换四行
-   `initrd` / `title` / `version` / `sort-key`，并把 `options` 里的
-   `androidboot.selinux` 改成 `permissive`
-6. 回读核对：新条目还指着同一个内核、`initrd` 指向刚写的文件、`options` 没丢、行数没变
+1. 校验 `ramdisk/orangefox-gaokun3.ramdisk.img` 的 sha256（有伴随文件就比对）
+2. 找到设备，读出当前槽（`_a` 或 `_b`）与 ESP 剩余空间
+3. 决定用哪一份 gk3boot：ESP 上已有 ROM 装的同版本、且字节一致就复用；否则写自己的 `fox/gk3boot.efi`
+4. 把 ramdisk 先推到 `/data`，复核 sha256，再拷进 ESP 的 `fox/`
+5. 写 `loader/entries/gk3boot-fox.conf`（内容见下），再回读核对 sha256
+6. 每一步都回读比对——ESP 是 FAT，写到一半的文件会让机器下次开机直接黑屏
 
-只碰三个路径：`<槽目录>/orangefox-gaokun3.ramdisk.img`、`loader/entries/gaokun3-fox-<slot>.conf`、
-以及可选的 EFI 变量。其它条目与 `loader.conf` 一个字都不写。
-
-### 为什么条目要从安卓条目派生
-
-不是图省事。本机 recovery 与安卓共用同一个内核，所以两边的 `linux`、`devicetree`
-必须指向同一份文件，`options` 必须一致——否则「换了 ramdisk 之后起不来」这个结论
-就说明不了任何问题，因为你同时还改动了别的变量。
-
-`options` 里有几项是这台机器特有的（`fbcon=rotate:1`、`himax_hx83121a_spi.disable_pressure=0`、
-`efi_pstore.pstore_disable=1`、`snd_usb_audio.index=-2,-2,-2,-2`），漏一个屏幕方向就不对，
-或者触摸参数就变了。
-
-### 唯一必须偏离安卓条目的一项：selinux
-
-安卓条目是 `androidboot.selinux=enforcing`，这里要改成 `permissive`。
-OrangeFox 的 `bootable/recovery` 自带一套 sepolicy，与 `system/sepolicy` 不是同一组域，
-enforcing 下 recovery 起不来。安卓侧之所以能用 enforcing，是因为那边策略是齐的。
-这一项如果漏改，表现就是「黑屏或者卡住」，而不是报错——所以派生逻辑里显式覆盖它。
-
-
-### 为什么目录名不写死
-
-ESP 上的槽目录长这样：
+条目长这样：
 
 ```
-/<一串十六进制>/android/slot_a/
-/<一串十六进制>/android/slot_b/
+title      OrangeFox (gaokun3)
+version    gk3boot-0.3.0
+sort-key   0gk3fox
+efi        /EFI/gk3boot/0.3.0/gk3boot.efi
+options    gk3.dispatch=1 gk3.initrd=fox/ramdisk.img
 ```
 
-那串十六进制是安装器生成的，重装系统会变。所以脚本不拼路径，而是从安卓条目的
-`linux` 行（形如 `/<十六进制>/android/slot_b/Image`）反推目录，取它的父目录。
-换机器、重装、换槽都不用改脚本。
+`options` 里只有两个 `gk3.*`：`gk3.dispatch=1` 打开 BCB 分派，`gk3.initrd=` 指向 ESP 上的
+initrd。没有 `linux` / `devicetree` / `androidboot.*`——那些由 gk3boot 按当前槽现取现拼。
+
+### 只碰哪些路径
+
+| 路径 | 何时写 |
+|---|---|
+| `fox/ramdisk.img` | 内容变了才写（sha 一致就跳过） |
+| `fox/gk3boot.efi` | 只在需要自己那份 gk3boot 时写 |
+| `loader/entries/gk3boot-fox.conf` | 每次 `--deploy` |
+| `LoaderEntryOneShot`（EFI 变量） | 只有 `--boot` / `--unboot` 会碰 |
+
+`EFI/gk3boot/<ver>/` 是 ROM 管的引导器目录，本脚本**只读**：先比 sha256，相同就复用，
+不同就改用自己那份，绝不覆盖。`loader.conf`、其它条目、`loader/entries/` 下 gk3boot 自己
+管理的条目一个字节都不动。
+
+### 目录名不写死
+
+ESP 上的内核副本放在安装器生成的随机十六进制目录里（重装系统会变）。本仓库的条目不需要
+知道它在哪——那是 gk3boot 按当前槽自己找的。
 
 ---
 
 ## 成品是哪来的
 
-`ramdisk/orangefox-gaokun3.ramdisk.img` 是 OrangeFox 12.1 从源码构建出来的
-`ramdisk-recovery.img`，23.6 MiB，sha256：
+### ramdisk
+
+`ramdisk/orangefox-gaokun3.ramdisk.img` 是 OrangeFox 12.1 从源码构建出的
+`ramdisk-recovery.img`，23.5 MiB，sha256：
 
 ```
-7de2744e29b9910ee691cedefb056f93b6b00bf6e40f49ef7e0848428b77a8b7
+141870d30030f5b127d69bcf7799aa5a488fa5e219b30790ef59ba3749b717e9
 ```
 
-**只有 ramdisk，没有内核段。** 整份 `recovery.img`（56 MB）里的内核和 DTB 是构建机上的
-占位文件，不能刷，也不需要——本机本来就不用 recovery 自己的内核。
+构建来源：[`gaokun3-dev/orangefox_device_huawei_gaokun3`](https://github.com/gaokun3-dev/orangefox_device_huawei_gaokun3)
+的 release `v12.1-20261204`（CI 构建，head `37523b2`）。
 
-想自己重建（需要 Linux 和几十 GB 磁盘）：
+**只有 ramdisk，没有内核段。** 整份 `recovery.img`（约 24 MB）里的内核和 DTB 是构建机上的
+占位文件，不能刷，也不需要——本机 recovery 与安卓共用同一个内核。
 
-1. 同步 OrangeFox 12.1 源码树（`orangefox_sync.sh --branch 12.1`）
-2. 把设备树复制成 `device/huawei/gaokun3`
-3. 打 `patches/orangefox/` 里的补丁
-4. `lunch twrp_gaokun3-eng && mka recoveryimage`
-5. 从产物里取出 ramdisk 段
+### gk3boot
 
-设备树与构建接线在上游项目的 PR
-[vahiru/gaokun-android#244](https://github.com/vahiru/gaokun-android/pull/244) 里，
-本仓库只负责部署，不含构建。
+`gk3boot/gk3boot.efi` 是 [`gaokun3-dev/gk3boot`](https://github.com/gaokun3-dev/gk3boot)
+release `v0.3.0` 的产物，144,499 字节，sha256：
+
+```
+279b2a5484c89b2b12e9bba2686bf72b2bb37530cf6e66e01c9da41a65791341
+```
 
 ---
 
 ## 已验证 / 未验证
 
-**已验证**
+**已验证（2026-12-06 真机）**
 
-- 这份 ramdisk 在本机真机启动通过，进入 OrangeFox 主界面，**触摸正常**（2026-11-30）
-- 部署脚本的 `--status` 在真机上跑通（设备 `gaokun3`、槽 `_b`、ESP 64% 已用）
+- 上面这份 ramdisk 与 gk3boot 0.3.0，按这个条目内容在本机启动通过，进入 OrangeFox 主界面，触摸正常
+- 做了一次**同版本 OTA**（`_a` → `_b`），fox 条目与 ramdisk 一个字节都没改，槽位自动跟到 `_b`，
+  四个动态分区全部挂载成功、`bad geometry` 计数 0
+- 反向再验一次（`_b` → `_a`）结果一致
 
 **未验证（如实列出）**
 
-- 部署脚本的 `--deploy` / `--boot` 尚未在本机真机完整跑过一遍
-- 完整的 OTA 路径（构建期把 ramdisk 塞进 `vendor`、OTA 后自动铺条目）没跑过
+- 本脚本的 `--deploy` 完整写入流程（会写 ESP）还没有在真机上跑过一遍；上面的结论来自同样内容的手工部署
+- `--boot` / `--unboot` 还没有在真机上跑过
+- `fox/gk3boot.efi` 这条路径（自己那份 gk3boot）还没有实测过；本机用的是 ROM 装的那份
 - recovery 里的 ADB 没有枚举成功，原因未定位
-- 分区挂载、`/super`、备份、刷写、`/data` 写入都还没逐项验证
+- 在 OrangeFox 里刷 A/B OTA 包不可用（`update_engine` 起不来，属 HIDL/AIDL 代际不匹配，
+  与槽位无关）；需要刷包时走系统自带的 AOSP recovery
 
-如果 `--deploy` 跑出问题，`--remove` 会把它铺的东西全删掉，`loader.conf` 不受影响。
+如果 `--deploy` 跑出问题，`--remove` 会把它铺的东西全删掉（连旧版铺过的路径一起），
+`loader.conf` 与 `EFI/gk3boot/` 不受影响。
 
 ---
 
@@ -196,15 +229,28 @@ ESP 上的槽目录长这样：
 | 提示找不到 adb | platform-tools 没加 PATH | 设 `ANDROID_SDK_ROOT` 指向 SDK 目录 |
 | 看不到设备 | 没允许 USB 调试 | 设备上点允许；`adb devices` 检查 |
 | 提示需要 root | `adb shell` 降成了 shell 用户 | 在设备上给 adb 授权 su |
-| 选了 OrangeFox 开机黑屏 | ramdisk 在这版内核上起不来 | 长按电源 15 秒硬关机，正常开机；然后 `--remove` |
+| 提示没有 ramdisk | 没下成品 | 按「先取成品」从 Releases 下载放回 `ramdisk/` |
+| 选了 OrangeFox 开机黑屏 | gk3boot 或 ramdisk 有问题 | 长按电源 15 秒硬关机，正常开机；然后 `--remove` |
+| 开机菜单里没有这一项 | 条目没写成功 | `--status` 看条目在不在；不在就重跑 `--deploy` |
 | 想彻底清掉 | | `deploy.cmd --remove` |
 
-ESP 只有 296 MiB，跟系统共用。脚本会先算空间再写，不够就停。
-装完这个占 23.6 MiB，剩余空间从 108 MiB 降到约 85 MiB。
+ESP 共 296 MiB，跟系统共用。脚本会先算空间再写，不够就停，不会写半个文件。
+装完占 23.5 MiB（外加可能的 144 KB 自己那份 gk3boot）。
+
+---
+
+## 旧版（2026-11-30）铺过的东西
+
+最早那版用的是「从安卓条目派生、只换 initrd」的做法，铺的是
+`<槽目录>/orangefox-gaokun3.ramdisk.img` 与 `loader/entries/gaokun3-fox-<slot>.conf`。
+那套做法在 OTA 换槽后会挂不上分区，已作废。
+
+`--remove` 会把这些旧路径一并删掉，`--status` 也会列出来。升级时直接跑一次 `--deploy` 即可，
+新条目与旧条目名字不同，不会互相覆盖。
 
 ---
 
 ## 许可
 
-脚本部分随本仓库；OrangeFox 本体遵循其自身许可（GPLv3）。
+脚本部分随本仓库；OrangeFox 本体遵循其自身许可（GPLv3），gk3boot 遵循其仓库的许可。
 `ramdisk` 内的组件版权归各自作者所有。
