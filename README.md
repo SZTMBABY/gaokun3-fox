@@ -94,7 +94,7 @@ dm 设备比 ext4 超级块声明的块数短，内核回 `bad geometry: block c
 到 [Releases](https://github.com/SZTMBABY/gaokun3-fox/releases) 下载一个 **zip**，解压即可，不用再放任何文件：
 
 ```
-gaokun3-fox-v0.3.1.zip
+gaokun3-fox-v0.3.2.zip
 └─ gaokun3-fox/
    ├─ deploy.cmd        ← Windows 双击这个
    ├─ deploy.sh         ← Linux / macOS 用这个
