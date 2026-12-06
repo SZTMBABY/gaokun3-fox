@@ -11,3 +11,6 @@
 
 # 版本号文件由脚本按字节读（只取版本串），行尾固定 LF，别让 autocrlf 插进来
 gk3boot/VERSION text eol=lf
+
+# PowerShell：用 LF 存，带 UTF-8 BOM（不然 Windows PowerShell 5.1 会按 GBK 解析中文）
+*.ps1 text eol=lf

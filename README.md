@@ -60,8 +60,9 @@ dm 设备比 ext4 超级块声明的块数短，内核回 `bad geometry: block c
 ### 需要什么
 
 - **这台机器上已经装着安卓系统**——本仓库只给装了安卓的机器用（见下一节，装之前会先检查，没装直接拒绝）
-- 一台能连它的电脑：Windows（或在 Linux/macOS 上用 `bash deploy.sh`）
-- **Git for Windows**（提供 bash；Windows 10/11 自带的那个不算）
+- 一台能连它的电脑：
+  - Windows：**不用装任何东西**，系统自带的 Windows PowerShell 5.1 就够（有 PowerShell 7 会优先用它）
+  - Linux / macOS：用 `bash deploy.sh`（逻辑与 Windows 版一致）
 - Android SDK 的 `platform-tools`（提供 `adb`）。脚本**不写死路径**，会按名字自动找：
   `ADB` 环境变量 → PATH 里的 `adb`/`adb.exe` → `ANDROID_SDK_ROOT`/`ANDROID_HOME`/`ANDROID_SDK_HOME` →
   各家默认位置（Android Studio、scoop、brew、发行版包、chocolatey）→ 最后在常见目录下按文件名搜一遍
@@ -93,7 +94,7 @@ dm 设备比 ext4 超级块声明的块数短，内核回 `bad geometry: block c
 到 [Releases](https://github.com/SZTMBABY/gaokun3-fox/releases) 下载一个 **zip**，解压即可，不用再放任何文件：
 
 ```
-gaokun3-fox-v0.3.0.zip
+gaokun3-fox-v0.3.1.zip
 └─ gaokun3-fox/
    ├─ deploy.cmd        ← Windows 双击这个
    ├─ deploy.sh         ← Linux / macOS 用这个
@@ -169,7 +170,7 @@ deploy.cmd --boot     把「下一次」启动设为 OrangeFox（不重启）
 deploy.cmd --unboot   撤销上面那个设置
 ```
 
-Linux / macOS / Git Bash 里把 `deploy.cmd` 换成 `bash deploy.sh`，参数一样。
+Windows 上这些参数都由 `deploy.ps1` 处理；Linux / macOS 把命令换成 `bash deploy.sh`，参数一样。
 
 ### gk3boot 只有一条落点
 
@@ -356,7 +357,7 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 
 | 现象 | 原因 | 怎么办 |
 | --- | --- | --- |
-| 提示找不到 bash | 没装 Git for Windows | 装一个，默认选项即可 |
+| 提示「deploy.ps1 not found」 | 只解压了部分文件 | 整个 zip 重新解压一次 |
 | 提示找不到 adb | 没装 platform-tools，或装在脚本没搜到的位置 | 装一个，或设 `ADB` 环境变量直接指向 `adb.exe` |
 | 提示「这台机器没装安卓」 | 设备上没有安卓系统 | 先装安卓系统；本仓库不负责装系统 |
 | 提示「adb 拿不到 root」 | `adb shell` 不是 root | 先 `adb root`；不行就在设备上给 adb shell 授权 su |
