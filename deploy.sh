@@ -82,24 +82,46 @@ step() { echo; echo "── $* ──"; }
 die()  { echo "✗ $*" >&2; exit 1; }
 
 # ── 找 adb ────────────────────────────────────────────────────────────────
-# 不假设 adb 在 PATH 里：Windows 上 platform-tools 通常没加 PATH，而双击运行时
-# 的环境变量跟交互式终端也不一样。顺序：PATH → ANDROID_SDK_ROOT/HOME → 常见位置。
+# 不写死任何路径：每台机器的 adb 位置都不一样。顺序是
+#   1) 环境变量 ADB 直接指定
+#   2) PATH 里叫 adb / adb.exe 的
+#   3) ANDROID_SDK_ROOT / ANDROID_HOME / ANDROID_SDK_HOME 下的 platform-tools
+#   4) 各家默认安装位置（Android Studio、scoop、brew、发行版包、chocolatey）
+#   5) 最后按文件名在几个常见根目录下有界搜一遍（限深度 4，不扫整盘）
 find_adb() {
     command -v adb >/dev/null 2>&1 && { command -v adb; return 0; }
     local root cand
-    for root in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" \
+    for root in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" "${ANDROID_SDK_HOME:-}" \
                 "${LOCALAPPDATA:-}/Android/Sdk" \
                 "$HOME/AppData/Local/Android/Sdk" \
                 "$HOME/Library/Android/sdk" \
-                "$HOME/Android/Sdk"; do
+                "$HOME/Android/Sdk" \
+                "$HOME/scoop/apps/adb/current" \
+                "$HOME/scoop/apps/platform-tools/current" \
+                "/usr/local/share/android-sdk" "/opt/android-sdk" "/usr/lib/android-sdk"; do
         [ -n "$root" ] || continue
-        for cand in "$root/platform-tools/adb.exe" "$root/platform-tools/adb"; do
-            [ -x "$cand" ] && { echo "$cand"; return 0; }
+        for cand in "$root/platform-tools/adb.exe" "$root/platform-tools/adb" "$root/adb.exe" "$root/adb"; do
+            [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
         done
+    done
+    # 包管理器通常把可执行直接放进 bin
+    for cand in "/c/ProgramData/chocolatey/bin/adb.exe" "/usr/local/bin/adb" "/usr/bin/adb" \
+                "/opt/homebrew/bin/adb" "$HOME/bin/adb"; do
+        [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
+    done
+    # 兜底：按文件名找（限深度，避免扫整盘）
+    for root in "${USERPROFILE:-/c/Users/${USERNAME:-}}" "$HOME" "/usr/local" "/opt"; do
+        [ -d "$root" ] || continue
+        cand=$(find "$root" -maxdepth 4 -type f \( -name adb -o -name adb.exe \) 2>/dev/null | head -1)
+        [ -n "$cand" ] && [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
     done
     return 1
 }
-ADB=$(find_adb) || die "找不到 adb。装了 Android SDK platform-tools 的话，把它加进 PATH，或设 ANDROID_SDK_ROOT。"
+if [ -n "${ADB:-}" ]; then
+    [ -x "$ADB" ] || die "环境变量 ADB 指向的 $ADB 不可执行"
+else
+    ADB=$(find_adb) || die "找不到 adb。装 Android SDK platform-tools（或把 adb 加进 PATH），也可以设环境变量 ADB 指过去。"
+fi
 export ADB
 
 # ★ adb 首次启动 server 时会 fork 一个 daemon，而那个 daemon 会继承当前进程的
@@ -120,7 +142,7 @@ if [ -z "$SER" ]; then
         fi
     done
 fi
-[ -n "$SER" ] || die "adb 里看不到 gaokun3（先连 USB，并在设备上允许 USB 调试）"
+[ -n "$SER" ] || die "adb 里看不到 gaokun3。三种可能：没连 USB、设备上没允许 USB 调试、或者这台机器根本没装安卓系统（本仓库只给装了安卓的机器用）。"
 export SER
 
 S() { "$ADB" -s "$SER" shell "$@" < /dev/null 2>&1 | tr -d '\r'; }
@@ -181,6 +203,30 @@ check_local() {
     [ -f "$RAMDISK_LOCAL" ] || die "没有 $RAMDISK_LOCAL —— 按 README「先取成品」一节从 Releases 取回来放进 ramdisk/"
     [ -f "$GK3_LOCAL" ] || die "没有 $GK3_LOCAL —— 这个文件本该随仓库一起，检查 clone 是否完整"
     [ -n "$GK3_VER" ] || die "$GK3_VER_FILE 是空的（里面应是 gk3boot 版本号，如 0.3.0）"
+}
+
+# 只给「已经装了安卓」的机器用。OrangeFox 的内核与 DTB 来自当前槽的 boot_x，
+# 动态分区来自安卓的 super；没有安卓系统，装上去也没有可启动的内核。
+# 四项都要过，缺一条就拒绝。只在安装时调用 —— 卸载不受这条限制。
+require_android() {
+    local dev rel gv sysdev szsec mib n
+    step "检查安卓系统"
+    dev=$(S 'getprop ro.product.device')
+    rel=$(S 'getprop ro.build.version.release')
+    gv=$(S 'getprop ro.vendor.gaokun3.version')
+    [ "$dev" = gaokun3 ] || die "这台设备报 ro.product.device=$dev，不是 gaokun3。本仓库只支持华为 MateBook E Go。"
+    [ -n "$rel" ] || die "读不到 ro.build.version.release —— 当前没有运行中的安卓系统，不装。"
+    [ -n "$gv" ] || die "读不到 ro.vendor.gaokun3.version —— 这不是 gaokun3 的安卓系统，不装。"
+    sysdev=$(S "readlink -f /dev/block/by-name/boot$SLOT 2>/dev/null")
+    [ -n "$sysdev" ] || die "找不到当前槽的 boot$SLOT 分区 —— 这台机器上没有安卓系统，不装。"
+    szsec=$(S "cat /sys/class/block/$(basename "$sysdev")/size 2>/dev/null")
+    [ -n "$szsec" ] || die "读不到 boot$SLOT 的大小，无法确认安卓系统是否完整，不装。"
+    [ "$szsec" -gt 0 ] 2>/dev/null || die "boot$SLOT 是空的（0 扇区）—— 没有安卓系统，不装。"
+    mib=$(( szsec * 512 / 1048576 ))
+    n=$(S "ls $ESP_DIR/loader/entries/*-android-*.conf 2>/dev/null | wc -l" | tr -d ' ')
+    [ "${n:-0}" -gt 0 ] || die "ESP 上没有安卓启动条目（*-android-*.conf）—— 这台机器没装安卓，不装 OrangeFox。"
+    say "产品名 $dev　安卓 $rel　系统版本 $gv"
+    say "当前槽 boot$SLOT（$sysdev）${mib} MiB　ESP 上的安卓条目 ${n} 条"
 }
 
 # 条目的唯一生成点：生成到本地文件再推送覆盖，演练与实写走同一段逻辑。
@@ -374,6 +420,7 @@ say "序列号 $SER　槽 $SLOT　内核 $(S 'uname -r')"
 say "系统版本 ro.vendor.gaokun3.version=$ROM_VER"
 
 need_mounted ro
+require_android
 free_kb=$(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'")
 already=$(sha_dev "$ESP_DIR/$RAMDISK_ESP")
 gk3_esp_sha=$(sha_dev "$ESP_DIR/$GK3_ESP")

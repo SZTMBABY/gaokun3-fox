@@ -59,10 +59,34 @@ dm 设备比 ext4 超级块声明的块数短，内核回 `bad geometry: block c
 
 ### 需要什么
 
-- 一台 Windows（或在 Linux/macOS 上用 `bash deploy.sh`）
+- **这台机器上已经装着安卓系统**——本仓库只给装了安卓的机器用（见下一节，装之前会先检查，没装直接拒绝）
+- 一台能连它的电脑：Windows（或在 Linux/macOS 上用 `bash deploy.sh`）
 - **Git for Windows**（提供 bash；Windows 10/11 自带的那个不算）
-- Android SDK 的 `platform-tools`（提供 `adb`）。没有的话装一个，或设 `ANDROID_SDK_ROOT`
+- Android SDK 的 `platform-tools`（提供 `adb`）。脚本**不写死路径**，会按名字自动找：
+  `ADB` 环境变量 → PATH 里的 `adb`/`adb.exe` → `ANDROID_SDK_ROOT`/`ANDROID_HOME`/`ANDROID_SDK_HOME` →
+  各家默认位置（Android Studio、scoop、brew、发行版包、chocolatey）→ 最后在常见目录下按文件名搜一遍
 - 设备已 root（本机是 KernelSU，`adb shell` 默认就是 root）
+
+### 装之前会先确认你装的是安卓
+
+OrangeFox 的内核与 DTB 来自当前槽的 `boot_x`，动态分区来自安卓的 `super`。
+没有安卓，装上去也没有能启动的内核，所以脚本会先查四项，缺一条就拒绝：
+
+| 检查 | 不过时会说 |
+|---|---|
+| `ro.product.device` 是 `gaokun3` | 这台设备不是华为 MateBook E Go，只支持这一款 |
+| `ro.build.version.release` 有值 | 读不到 —— 当前没有运行中的安卓系统 |
+| `ro.vendor.gaokun3.version` 有值 | 这不是 gaokun3 的安卓系统 |
+| 当前槽的 `boot_a`/`boot_b` 存在且非空 | 找不到 boot 分区 / 它是空的 —— 没有安卓系统 |
+| ESP 上有 `*-android-*.conf` 条目 | 没有安卓启动条目 —— 这台机器没装安卓 |
+
+全过时打印实测值，一眼能看出查的是哪台机器：
+
+```
+── 检查安卓系统 ──
+  产品名 gaokun3　安卓 17　系统版本 1.0.0
+  当前槽 boot_b（/dev/block/nvme0n1p12）64 MiB　ESP 上的安卓条目 4 条
+```
 
 ### 先取成品
 
@@ -264,6 +288,10 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 - 菜单、`--dry-run`、三种 gk3boot 状态（不存在 / 一致 / 不一致）的提示路径都在真机上跑过：
   不一致用临时把 `gk3boot/VERSION` 指到 ESP 上那个 0.2.0 目录来造，确认它会报错退出、不写任何东西；
   「不存在」用临时改成 0.9.9 造，只跑到演练（没有真建目录）
+- adb 的自动识别在真机验过三种：PATH 里没有 adb 时能从默认位置找到；设 `ADB` 环境变量可直接指定；
+  指到不存在的文件会明确报错
+- 「装之前检查安卓系统」只验了正例（本机四项全过）；「没装安卓 → 拒绝」这条在真机上造不出来，
+  只按代码路径确认
 
 **未验证（如实列出）**
 
@@ -283,7 +311,8 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 | 现象 | 原因 | 怎么办 |
 | --- | --- | --- |
 | 提示找不到 bash | 没装 Git for Windows | 装一个，默认选项即可 |
-| 提示找不到 adb | platform-tools 没加 PATH | 设 `ANDROID_SDK_ROOT` 指向 SDK 目录 |
+| 提示找不到 adb | 没装 platform-tools，或装在脚本没搜到的位置 | 装一个，或设 `ADB` 环境变量直接指向 `adb.exe` |
+| 提示「这台机器没装安卓」 | 设备上没有安卓系统 | 先装安卓系统；本仓库不负责装系统 |
 | 看不到设备 | 没允许 USB 调试 | 设备上点允许；`adb devices` 检查 |
 | 提示需要 root | `adb shell` 降成了 shell 用户 | 在设备上给 adb 授权 su |
 | 提示没有 ramdisk | 没下成品 | 按「先取成品」从 Releases 下载放回 `ramdisk/` |
