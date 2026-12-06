@@ -122,6 +122,14 @@ S() { "$ADB" -s "$SER" shell "$@" < /dev/null 2>&1 | tr -d '\r'; }
 # （该拦的不拦，而 `S "[ -f x ]" && die` 则会永远误报）。
 Sex() { "$ADB" -s "$SER" shell "$@" < /dev/null > /dev/null 2>&1; }
 
+# 推一个本地文件到设备。失败时把 adb 自己那一行带出来 —— 否则只看到
+# 「推送条目失败」，不知道是路径不对、设备断线还是没权限。
+push_to() {   # $1 = 本地文件，$2 = 设备路径
+    local out
+    out=$("$ADB" -s "$SER" push "$(win "$1")" "$2" 2>&1) || \
+        die "adb push 到 $2 失败：$(printf '%s\n' "$out" | tail -1)"
+}
+
 # ── 前置检查 ──────────────────────────────────────────────────────────────
 [ "$(S 'echo ok')" = ok ] || die "adb 连不上 $SER（adb devices 看看）"
 [ "$(S 'id -u')" = 0 ] || die "需要 root。本机 adb shell 默认就是 root；如果降成 shell 用户了，先在设备上授权 su。"
@@ -153,6 +161,9 @@ sha_local() {
     elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
     fi
 }
+# adb 是 Windows 程序，只认 Windows 路径；而 Git for Windows 的 bash 里 $PWD 是 /d/...
+# 这种 MSYS 形式。上面的 MSYS_NO_PATHCONV 关掉了自动改写，所以推本地文件前自己转一次。
+win() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
 human() { awk -v b="$1" 'BEGIN{printf "%.2f MiB", b/1048576}'; }
 
 # 本地成品是否就位、校验是否通过。--status 不要求它们存在。
@@ -364,7 +375,7 @@ if do_write; then
         step "ramdisk"
         # 先推到 /data 再写 ESP：ESP 是 FAT，直接 push 期间设备若重启会留下半个文件；
         # /data 上留残片无害，复核过再往 ESP 拷。
-        "$ADB" -s "$SER" push "$RAMDISK_LOCAL" "$TMP_DIR/ramdisk.img" >/dev/null 2>&1 || die "adb push 失败"
+        push_to "$RAMDISK_LOCAL" "$TMP_DIR/ramdisk.img"
         dev_got=$(sha_dev "$TMP_DIR/ramdisk.img")
         [ -n "$dev_got" ] || die "设备上算不出 sha256，无法复核传输"
         [ "$dev_got" = "$want" ] || die "推到设备后 sha256 变了（$dev_got）—— 传输有问题，别继续"
@@ -385,7 +396,7 @@ if do_write; then
         if [ "$cur" = "$gk3_want" ]; then
             say "$GK3_PRIVATE_ESP 已是最新，跳过"
         else
-            "$ADB" -s "$SER" push "$GK3_LOCAL" "$TMP_DIR/gk3boot.efi" >/dev/null 2>&1 || die "adb push gk3boot.efi 失败"
+            push_to "$GK3_LOCAL" "$TMP_DIR/gk3boot.efi"
             got=$(sha_dev "$TMP_DIR/gk3boot.efi")
             [ "$got" = "$gk3_want" ] || die "gk3boot.efi 推到设备后 sha256 变了（$got）"
             need_mounted rw
@@ -403,7 +414,7 @@ if do_write; then
 
     # ── 条目 ──
     step "条目"
-    "$ADB" -s "$SER" push "$REPO/.entry-preview.conf" "$TMP_DIR/new.conf" >/dev/null 2>&1 || die "推送条目失败"
+    push_to "$REPO/.entry-preview.conf" "$TMP_DIR/new.conf"
     need_mounted rw
     Sex "cp $TMP_DIR/new.conf '$ESP_DIR/$ENTRY_ESP'" || die "写条目失败"
     S "sync"
