@@ -198,11 +198,15 @@ ESP_DEV=/dev/block/by-name/EFI_system_partition
 [ "$(S "test -b $ESP_DEV && echo yes")" = yes ] \
     || die "找不到 $ESP_DEV（本机 ESP 的 PARTLABEL 叫 EFI_system_partition，不叫 esp）"
 
+# 挂 ESP。判据是「这个分区上有 loader/ 目录」，不是「里面有条目」：
+#   - 有 loader/ 才像 ESP，防挂错分区（这条保险保留）
+#   - 但不要求 loader/entries/*.conf 存在 —— 否则条目一旦被清空，
+#     连卸载和看现状都会被同一个检查拦住，装不上也卸不掉
 mount_esp() {   # $1 = ro|rw；成功回 OK
     S "mkdir -p $ESP_DIR
        mountpoint -q $ESP_DIR && umount $ESP_DIR
        mount -t vfat -o ${1:-ro} $ESP_DEV $ESP_DIR || { echo NOMOUNT; exit 1; }
-       ls $ESP_DIR/loader/entries/*.conf >/dev/null 2>&1 || { umount $ESP_DIR 2>/dev/null; echo NOENTRIES; exit 1; }
+       test -d $ESP_DIR/loader || { umount $ESP_DIR 2>/dev/null; echo NOESP; exit 1; }
        echo OK"
 }
 umount_esp() { S "mountpoint -q $ESP_DIR && umount $ESP_DIR; rmdir $ESP_DIR 2>/dev/null" >/dev/null 2>&1; }
@@ -213,7 +217,7 @@ cleanup() { umount_esp; umount_efivars; }
 trap cleanup EXIT
 need_mounted() {   # $1 = ro|rw
     local r; r=$(mount_esp "${1:-ro}")
-    [ "$r" = OK ] || die "挂不上 ESP，或它上面没有 loader/entries/*.conf（返回：$r）"
+    [ "$r" = OK ] || die "挂不上 ESP，或这个分区上没有 loader/ 目录（返回：$r）"
 }
 
 # 设备侧 sha256（toybox 有 sha256sum；算不出就返回空，由调用方决定要不要紧）

@@ -345,6 +345,7 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 | 提示找不到 adb | 没装 platform-tools，或装在脚本没搜到的位置 | 装一个，或设 `ADB` 环境变量直接指向 `adb.exe` |
 | 提示「这台机器没装安卓」 | 设备上没有安卓系统 | 先装安卓系统；本仓库不负责装系统 |
 | 提示「adb 拿不到 root」 | `adb shell` 不是 root | 先 `adb root`；不行就在设备上给 adb shell 授权 su |
+| 提示「挂不上 ESP，或这个分区上没有 `loader/` 目录」 | 挂到的不是 ESP，或者 ESP 被整盘清过 | 手动 `adb shell` 挂 `/dev/block/by-name/EFI_system_partition` 看一眼 |
 | 看不到设备 | 没允许 USB 调试 | 设备上点允许；`adb devices` 检查 |
 | 提示需要 root | `adb shell` 降成了 shell 用户 | 在设备上给 adb 授权 su |
 | 提示没有 ramdisk | 没下成品 | 按「先取成品」从 Releases 下载放回 `ramdisk/` |
