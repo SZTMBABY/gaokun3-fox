@@ -3,10 +3,10 @@
 # 把 OrangeFox ramdisk 铺到华为 MateBook E Go（gaokun3）的 ESP，并写一个由 gk3boot 加载的
 # systemd-boot 条目。铺完不会重启，也不改 loader.conf 的 default。
 #
-#   bash deploy.sh              菜单：安装 / 卸载 / 看现状
+#   bash deploy.sh              先探状态，探完再给菜单（安装 / 卸载）
 #   bash deploy.sh --install    安装（先列清单并等确认；--yes 跳过）
 #   bash deploy.sh --remove     卸载
-#   bash deploy.sh --status     只读：装了什么、剩多少空间、下一次启动走哪
+#   bash deploy.sh --status     只读：把状态打一遍，不写任何东西
 #   bash deploy.sh --boot       把【下一次】启动设为 OrangeFox（写 EFI 变量，不重启）
 #   bash deploy.sh --unboot     撤销上一次 --boot
 #   bash deploy.sh --dry-run    演练：全部走一遍但不写 ESP
@@ -21,6 +21,9 @@
 #
 # ★ gk3boot 是硬依赖：0.3.0 才有 gk3.initrd。本仓库内嵌 0.3.0 的 gk3boot.efi
 #   （144,499 B，来自 gaokun3-dev/gk3boot 的 release，sha256 已核对）。
+#
+# ★ 顺序：连上 adb → 确认拿到 root（拿不到直接报错）→ 把整机状态探完 → 才给选项。
+#   探的内容包括 adb 路径、机型与槽位、ESP 容量、安卓是否可用、已装未装、gk3boot 三种状态。
 #
 # ★ 只有一条落点，就是 2026-12-06 手工部署走的那条：
 #       EFI/gk3boot/<仓库里的版本>/gk3boot.efi
@@ -161,7 +164,13 @@ push_to() {   # $1 = 本地文件，$2 = 设备路径
 
 # ── 前置检查 ──────────────────────────────────────────────────────────────
 [ "$(S 'echo ok')" = ok ] || die "adb 连不上 $SER（adb devices 看看）"
-[ "$(S 'id -u')" = 0 ] || die "需要 root。本机 adb shell 默认就是 root；如果降成 shell 用户了，先在设备上授权 su。"
+
+# 挂 ESP、写引导文件全靠 adb shell 的 root 身份，拿不到 root 什么都做不了，
+# 所以放在最前面，别等探到一半才失败。
+ROOT_UID=$(S 'id -u')
+[ "$ROOT_UID" = 0 ] \
+    || die "adb 拿不到 root（id -u = ${ROOT_UID:-空}）。挂 ESP 需要 root：先试 adb root，或在设备上给 adb shell 授权 su，再重跑。"
+
 SLOT=$(S 'getprop ro.boot.slot_suffix')
 case "$SLOT" in _a|_b) ;; *) die "读不到 ro.boot.slot_suffix（拿到 '$SLOT'）" ;; esac
 ROM_VER=$(S 'getprop ro.vendor.gaokun3.version')
@@ -205,28 +214,109 @@ check_local() {
     [ -n "$GK3_VER" ] || die "$GK3_VER_FILE 是空的（里面应是 gk3boot 版本号，如 0.3.0）"
 }
 
-# 只给「已经装了安卓」的机器用。OrangeFox 的内核与 DTB 来自当前槽的 boot_x，
-# 动态分区来自安卓的 super；没有安卓系统，装上去也没有可启动的内核。
-# 四项都要过，缺一条就拒绝。只在安装时调用 —— 卸载不受这条限制。
-require_android() {
-    local dev rel gv sysdev szsec mib n
-    step "检查安卓系统"
+# ── 判定「这台机器是不是装了安卓的 gaokun3」──────────────────────────────
+# 只判定，不退出：结果放 ANDROID_OK（1/0）与 ANDROID_WHY（不过的原因）。
+# OrangeFox 的内核与 DTB 来自当前槽的 boot_x，动态分区来自安卓的 super；
+# 没有安卓就没有可启动的内核，所以安装前必须过这一关，卸载不受限制。
+# 调用前 ESP 必须已挂载（要数安卓条目）。
+check_android() {
+    local dev rel gv sysdev szsec n
+    ANDROID_OK=0; ANDROID_WHY=""
+    ANDROID_REL=""; ANDROID_GV=""; ANDROID_BOOT=""; ANDROID_ENTRIES=0
     dev=$(S 'getprop ro.product.device')
+    [ "$dev" = gaokun3 ] || { ANDROID_WHY="ro.product.device=$dev，不是 gaokun3"; return; }
     rel=$(S 'getprop ro.build.version.release')
+    [ -n "$rel" ] || { ANDROID_WHY="读不到 ro.build.version.release"; return; }
     gv=$(S 'getprop ro.vendor.gaokun3.version')
-    [ "$dev" = gaokun3 ] || die "这台设备报 ro.product.device=$dev，不是 gaokun3。本仓库只支持华为 MateBook E Go。"
-    [ -n "$rel" ] || die "读不到 ro.build.version.release —— 当前没有运行中的安卓系统，不装。"
-    [ -n "$gv" ] || die "读不到 ro.vendor.gaokun3.version —— 这不是 gaokun3 的安卓系统，不装。"
+    [ -n "$gv" ] || { ANDROID_WHY="读不到 ro.vendor.gaokun3.version"; return; }
     sysdev=$(S "readlink -f /dev/block/by-name/boot$SLOT 2>/dev/null")
-    [ -n "$sysdev" ] || die "找不到当前槽的 boot$SLOT 分区 —— 这台机器上没有安卓系统，不装。"
+    [ -n "$sysdev" ] || { ANDROID_WHY="找不到当前槽的 boot$SLOT 分区"; return; }
     szsec=$(S "cat /sys/class/block/$(basename "$sysdev")/size 2>/dev/null")
-    [ -n "$szsec" ] || die "读不到 boot$SLOT 的大小，无法确认安卓系统是否完整，不装。"
-    [ "$szsec" -gt 0 ] 2>/dev/null || die "boot$SLOT 是空的（0 扇区）—— 没有安卓系统，不装。"
-    mib=$(( szsec * 512 / 1048576 ))
+    [ -n "$szsec" ] || { ANDROID_WHY="读不到 boot$SLOT 的大小"; return; }
+    [ "$szsec" -gt 0 ] 2>/dev/null || { ANDROID_WHY="boot$SLOT 是空的（0 扇区）"; return; }
     n=$(S "ls $ESP_DIR/loader/entries/*-android-*.conf 2>/dev/null | wc -l" | tr -d ' ')
-    [ "${n:-0}" -gt 0 ] || die "ESP 上没有安卓启动条目（*-android-*.conf）—— 这台机器没装安卓，不装 OrangeFox。"
-    say "产品名 $dev　安卓 $rel　系统版本 $gv"
-    say "当前槽 boot$SLOT（$sysdev）${mib} MiB　ESP 上的安卓条目 ${n} 条"
+    [ "${n:-0}" -gt 0 ] || { ANDROID_WHY="ESP 上没有安卓启动条目（*-android-*.conf）"; return; }
+    ANDROID_OK=1
+    ANDROID_REL=$rel; ANDROID_GV=$gv; ANDROID_ENTRIES=$n
+    ANDROID_BOOT="boot$SLOT（$sysdev）$(( szsec * 512 / 1048576 )) MiB"
+}
+
+# ── 开机第一件事：把整机状态探一遍（只读）───────────────────────────────
+# 顺序是「连上 → 拿到 root → 探完 → 才给选项」，所以探测放在菜单之前。
+# 结束后 ESP 是卸载状态，后面的动作为了写会自己再挂。
+probe_state() {
+    step "检测设备"
+    say "adb：$ADB"
+    say "身份 root（id -u = 0）　序列号 $SER"
+    say "机型 $(S 'getprop ro.product.model')　槽 $SLOT　内核 $(S 'uname -r')"
+
+    need_mounted ro
+    ESP_TOTAL_KB=$(S "df -k $ESP_DIR | tail -1 | awk '{print \$2}'")
+    ESP_USED_KB=$(S "df -k $ESP_DIR | tail -1 | awk '{print \$3}'")
+    ESP_FREE_KB=$(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'")
+    ENTRY_SHA=$(sha_dev "$ESP_DIR/$ENTRY_ESP")
+    RAMDISK_ESP_SHA=$(sha_dev "$ESP_DIR/$RAMDISK_ESP")
+    ENTRY_EFI=$(S "awk '/^efi[ \\t]/{print \$2}' $ESP_DIR/$ENTRY_ESP 2>/dev/null")
+    gk3_esp_sha=$(sha_dev "$ESP_DIR/$GK3_ESP")
+    ENTRY_TEXT=$(S "sed 's/^/    /' $ESP_DIR/$ENTRY_ESP 2>/dev/null")
+    GK3_DIRS=$(S "for f in $ESP_DIR/EFI/gk3boot/*/gk3boot.efi; do
+                   [ -f \"\$f\" ] || continue
+                   d=\$(dirname \"\$f\")
+                   printf '  %-26s %8s  %s\\n' \"\$(basename \"\$d\")\" \"\$(wc -c < \"\$f\" | tr -d ' ')\" \"\$(sha256sum \"\$f\" | cut -c1-16)\"
+                 done; true")
+    check_android
+    ONESHOT=$(S "mkdir -p $EFI_DIR; mountpoint -q $EFI_DIR || mount -t efivarfs none $EFI_DIR 2>/dev/null
+                 dd if=$EFI_DIR/$VAR bs=1 skip=4 2>/dev/null | tr -d '\\0'")
+    umount_esp
+
+    if [ -z "$gk3_esp_sha" ]; then
+        GK3_STATE=new
+    elif [ -f "$GK3_LOCAL" ] && [ "$gk3_esp_sha" = "$(sha_local "$GK3_LOCAL")" ]; then
+        GK3_STATE=reuse
+    else
+        GK3_STATE=mismatch
+    fi
+
+    step "ESP"
+    say "共 $(( ${ESP_TOTAL_KB:-0} / 1024 )) MiB　已用 $(( ${ESP_USED_KB:-0} / 1024 )) MiB　剩 $(( ${ESP_FREE_KB:-0} / 1024 )) MiB"
+
+    step "安卓"
+    if [ "$ANDROID_OK" = 1 ]; then
+        say "安卓 $ANDROID_REL　系统版本 $ANDROID_GV"
+        say "$ANDROID_BOOT　ESP 上的安卓条目 $ANDROID_ENTRIES 条"
+    else
+        say "没有检测到可用的安卓系统：$ANDROID_WHY"
+        say "这种机器不能装 —— OrangeFox 的内核与 DTB 要从安卓的 boot_x 取。"
+    fi
+
+    step "OrangeFox"
+    if [ -n "$ENTRY_SHA" ]; then
+        say "已安装：$ENTRY_ESP"
+        say "  条目指向 $ENTRY_EFI"
+        if [ -n "$RAMDISK_ESP_SHA" ]; then
+            say "  $RAMDISK_ESP 在（sha256 ${RAMDISK_ESP_SHA:0:16}…）"
+        else
+            say "  $RAMDISK_ESP 不在（条目会起不来）"
+        fi
+        [ -n "$ENTRY_TEXT" ] && echo "$ENTRY_TEXT"
+    else
+        say "未安装：ESP 上没有 $ENTRY_ESP"
+    fi
+    case "$GK3_STATE" in
+    new)      say "gk3boot：$GK3_ESP 还没有（安装时新建）" ;;
+    reuse)    say "gk3boot：$GK3_ESP 已就位，与仓库内嵌的 $GK3_VER 字节一致" ;;
+    mismatch) say "gk3boot：$GK3_ESP 已存在但内容不同（安装会停下报错）" ;;
+    esac
+
+    step "ESP 上的 gk3boot 版本目录"
+    if [ -n "$GK3_DIRS" ]; then echo "$GK3_DIRS"; else say "（一个都没有）"; fi
+
+    step "下一次启动"
+    if [ -n "$ONESHOT" ]; then
+        say "OneShot = $ONESHOT（只有下一次）"
+    else
+        say "走 loader.conf 的 default"
+    fi
 }
 
 # 条目的唯一生成点：生成到本地文件再推送覆盖，演练与实写走同一段逻辑。
@@ -242,14 +332,27 @@ make_entry() {   # $1 = 输出文件；$2 = efi 路径（带前导斜杠）
     } > "$1"
 }
 
-# ── 交互菜单（不带任何参数启动时）─────────────────────────────────────────
+# ── 先探状态，再给选项 ────────────────────────────────────────────────────
+# 不管走哪条路径，进来先把整机状态探一遍：连上 adb、拿到 root、ESP 上有什么、
+# 安卓在不在、gk3boot 是哪种状态。探完才允许选动作。
+probe_state
+
+if [ "$ACTION" = --status ]; then
+    exit 0
+fi
+
 if [ $# -eq 0 ]; then
     echo
     echo "=== OrangeFox for gaokun3 ==="
     echo
-    echo "  1) 安装 / 重新安装"
+    if [ "$ANDROID_OK" != 1 ]; then
+        echo "  1) 安装（不可用：没有检测到安卓系统）"
+    elif [ -n "$ENTRY_SHA" ]; then
+        echo "  1) 重新安装"
+    else
+        echo "  1) 安装"
+    fi
     echo "  2) 卸载"
-    echo "  3) 只看现状（不写任何东西）"
     echo "  q) 退出"
     echo
     printf '选择 [1]：'
@@ -259,69 +362,11 @@ if [ $# -eq 0 ]; then
     case "${ans:-1}" in
     1) ACTION=--install ;;
     2) ACTION=--remove ;;
-    3) ACTION=--status ;;
     q|Q) echo "什么都没写，退出。"; exit 0 ;;
     *) echo "✗ 没有这个选项：$ans" >&2; exit 2 ;;
     esac
 fi
 ACTION=${ACTION:---install}
-
-# ── --status ──────────────────────────────────────────────────────────────
-if [ "$ACTION" = --status ]; then
-    step "设备"
-    say "序列号 $SER　槽 $SLOT　内核 $(S 'uname -r')"
-    say "系统版本 ro.vendor.gaokun3.version=$ROM_VER"
-    need_mounted ro
-    step "ESP 空间"
-    S "df -k $ESP_DIR | tail -1 | awk '{printf \"  共 %d MiB，已用 %d MiB，剩 %d MiB（%s）\\n\", \$2/1024, \$3/1024, \$4/1024, \$5}'"
-    step "条目"
-    if Sex "test -f '$ESP_DIR/$ENTRY_ESP'"; then
-        say "$ENTRY_ESP（$(bytes "$ESP_DIR/$ENTRY_ESP") 字节，sha256 $(sha_dev "$ESP_DIR/$ENTRY_ESP")）"
-        S "sed 's/^/    /' $ESP_DIR/$ENTRY_ESP"
-        cur_efi=$(S "awk '/^efi[ \\t]/{print \$2}' $ESP_DIR/$ENTRY_ESP")
-        [ -n "$cur_efi" ] && say "gk3boot：$cur_efi"
-    else
-        say "没有 $ENTRY_ESP —— 还没装过，或已经被卸载"
-    fi
-    step "本仓库铺的文件"
-    if Sex "test -f '$ESP_DIR/$RAMDISK_ESP'"; then
-        say "$RAMDISK_ESP  $(bytes "$ESP_DIR/$RAMDISK_ESP") 字节  sha256 $(sha_dev "$ESP_DIR/$RAMDISK_ESP")"
-    else
-        say "$RAMDISK_ESP  不存在"
-    fi
-    say "gk3boot 落点：$GK3_ESP"
-    esp_sha=$(sha_dev "$ESP_DIR/$GK3_ESP")
-    if [ -z "$esp_sha" ]; then
-        say "  这一份还不存在（安装时会新建）"
-    elif [ -f "$GK3_LOCAL" ] && [ "$esp_sha" = "$(sha_local "$GK3_LOCAL")" ]; then
-        say "  已就位，字节与仓库内嵌的 $GK3_VER 一致（$(bytes "$ESP_DIR/$GK3_ESP") 字节）"
-    else
-        say "  已存在但与仓库内嵌的 $GK3_VER 不一致 —— 安装会停下报错，需人工处理"
-    fi
-    step "ESP 上的 gk3boot 版本目录"
-    S "for f in $ESP_DIR/EFI/gk3boot/*/gk3boot.efi; do
-         [ -f \"\$f\" ] || continue
-         d=\$(dirname \"\$f\"); v=\$(basename \"\$d\")
-         printf '  %-28s %8s  %s\\n' \"\$v\" \"\$(wc -c < \"\$f\" | tr -d ' ')\" \"\$(sha256sum \"\$f\" | cut -c1-16)\"
-       done; true"
-    step "Android 正在用的那份"
-    S "for f in $ESP_DIR/loader/entries/gk3boot-android-*.conf; do
-         [ -f \"\$f\" ] || continue
-         printf '  %s → %s\\n' \"\$(basename \"\$f\")\" \"\$(awk '/^efi[ \\t]/{print \$2}' \"\$f\")\"
-       done; true"
-    step "旧版残留"
-    old=$(S "ls $ESP_DIR/loader/entries/${LEGACY_ENTRY_PREFIX}-*.conf 2>/dev/null | sed 's|.*/|  |'; ls $ESP_DIR/$LEGACY_GK3_ESP 2>/dev/null | sed 's|.*/|  |'; ls $ESP_DIR/*/android/slot*/$LEGACY_IMG 2>/dev/null | sed 's|.*/|  |'; true")
-    [ -n "$old" ] && echo "$old" || say "（无）"
-    step "下一次启动"
-    S "mkdir -p $EFI_DIR; mountpoint -q $EFI_DIR || mount -t efivarfs none $EFI_DIR 2>/dev/null
-       if [ -f $EFI_DIR/$VAR ]; then
-         printf '  OneShot = '; dd if=$EFI_DIR/$VAR bs=1 skip=4 2>/dev/null | tr -d '\\0'; echo
-       else
-         echo '  OneShot 未设置（下一次启动走 loader.conf 的 default）'
-       fi"
-    exit 0
-fi
-
 # ── --boot / --unboot ─────────────────────────────────────────────────────
 if [ "$ACTION" = --boot ] || [ "$ACTION" = --unboot ]; then
     S "mkdir -p $EFI_DIR; mountpoint -q $EFI_DIR || mount -t efivarfs none $EFI_DIR" >/dev/null 2>&1
@@ -363,7 +408,7 @@ fi
 # ── --remove ──────────────────────────────────────────────────────────────
 if [ "$ACTION" = --remove ]; then
     step "将要做的事"
-    say "删 loader/entries/$ENTRY_ESP"
+    say "删 $ENTRY_ESP"
     say "删 fox/ramdisk.img（存在才删）"
     say "顺手清理旧版留下的 fox/gk3boot.efi 与 gaokun3-fox-*"
     say "不删 EFI/gk3boot/ 里的引导器本体 —— 那是系统的东西，没人引用时由系统自己回收"
@@ -398,6 +443,9 @@ if [ "$ACTION" = --remove ]; then
 fi
 
 # ── --install ─────────────────────────────────────────────────────────────
+# 没有安卓就不装：证书链、内核、DTB 全在安卓那边。
+[ "$ANDROID_OK" = 1 ] \
+    || die "这台机器没有可用的安卓系统（$ANDROID_WHY），不装。OrangeFox 的内核与 DTB 要从安卓的 boot_x 取。"
 check_local
 size=$(wc -c < "$RAMDISK_LOCAL" | tr -d ' \n')
 want=$(sha_local "$RAMDISK_LOCAL")
@@ -415,12 +463,7 @@ say "ramdisk  $(human "$size")（$size 字节）"
 gk3_want=$(sha_local "$GK3_LOCAL")
 say "gk3boot  $GK3_VER  $(wc -c < "$GK3_LOCAL" | tr -d ' \n') 字节  sha256 $gk3_want"
 
-step "设备"
-say "序列号 $SER　槽 $SLOT　内核 $(S 'uname -r')"
-say "系统版本 ro.vendor.gaokun3.version=$ROM_VER"
-
 need_mounted ro
-require_android
 free_kb=$(S "df -k $ESP_DIR | tail -1 | awk '{print \$4}'")
 already=$(sha_dev "$ESP_DIR/$RAMDISK_ESP")
 gk3_esp_sha=$(sha_dev "$ESP_DIR/$GK3_ESP")

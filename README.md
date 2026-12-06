@@ -65,28 +65,28 @@ dm 设备比 ext4 超级块声明的块数短，内核回 `bad geometry: block c
 - Android SDK 的 `platform-tools`（提供 `adb`）。脚本**不写死路径**，会按名字自动找：
   `ADB` 环境变量 → PATH 里的 `adb`/`adb.exe` → `ANDROID_SDK_ROOT`/`ANDROID_HOME`/`ANDROID_SDK_HOME` →
   各家默认位置（Android Studio、scoop、brew、发行版包、chocolatey）→ 最后在常见目录下按文件名搜一遍
-- 设备已 root（本机是 KernelSU，`adb shell` 默认就是 root）
+- 设备已 root（本机是 KernelSU，`adb shell` 默认就是 root）。脚本开工第一件事就是查
+  `id -u`，不是 `0` 直接报错退出并提示「先试 `adb root`，或在设备上给 adb shell 授权 su」——
+  挂 ESP、写引导文件都靠这个身份，拿不到就什么都做不了
 
-### 装之前会先确认你装的是安卓
+### 开工第一件事：把整机状态探清楚
 
-OrangeFox 的内核与 DTB 来自当前槽的 `boot_x`，动态分区来自安卓的 `super`。
-没有安卓，装上去也没有能启动的内核，所以脚本会先查四项，缺一条就拒绝：
+顺序固定为「连上 adb → 拿到 root → 探完状态 → 才给选项」，不会一上来就问你装不装。
+
+探的内容包括：adb 走的是哪个可执行文件、root 身份、机型与槽位、ESP 容量、
+系统版本与 `boot` 分区、已装/未装、`gk3boot` 三种状态、ESP 上的 gk3boot 版本目录、下一次启动走哪。
+
+其中「是不是一台装了安卓的 gaokun3」查五项，缺一条就写在状态里（安装时据此拒绝）：
 
 | 检查 | 不过时会说 |
 |---|---|
-| `ro.product.device` 是 `gaokun3` | 这台设备不是华为 MateBook E Go，只支持这一款 |
-| `ro.build.version.release` 有值 | 读不到 —— 当前没有运行中的安卓系统 |
-| `ro.vendor.gaokun3.version` 有值 | 这不是 gaokun3 的安卓系统 |
-| 当前槽的 `boot_a`/`boot_b` 存在且非空 | 找不到 boot 分区 / 它是空的 —— 没有安卓系统 |
-| ESP 上有 `*-android-*.conf` 条目 | 没有安卓启动条目 —— 这台机器没装安卓 |
+| `ro.product.device` 是 `gaokun3` | `ro.product.device=…`，不是 gaokun3 |
+| `ro.build.version.release` 有值 | 读不到 `ro.build.version.release` |
+| `ro.vendor.gaokun3.version` 有值 | 读不到 `ro.vendor.gaokun3.version` |
+| 当前槽的 `boot_a`/`boot_b` 存在且非空 | 找不到 boot 分区 / 它是空的（0 扇区） |
+| ESP 上有 `*-android-*.conf` 条目 | ESP 上没有安卓启动条目 |
 
-全过时打印实测值，一眼能看出查的是哪台机器：
-
-```
-── 检查安卓系统 ──
-  产品名 gaokun3　安卓 17　系统版本 1.0.0
-  当前槽 boot_b（/dev/block/nvme0n1p12）64 MiB　ESP 上的安卓条目 4 条
-```
+没有安卓时状态段会直说「没有检测到可用的安卓系统：<原因>」，菜单里的安装项标成不可用。
 
 ### 先取成品
 
@@ -105,22 +105,49 @@ ramdisk 有 23.5 MiB，没有放进 git（每次 clone 都拉一遍不值）。�
 双击 deploy.cmd
 ```
 
-双击后先给一个菜单：
+双击后**先探一遍状态，探完才给菜单**：
 
 ```
+── 检测设备 ──
+  adb：…\platform-tools\adb.exe
+  身份 root（id -u = 0）　序列号 …
+  机型 MateBook E Go　槽 _b　内核 …
+
+── ESP ──
+  共 296 MiB　已用 189 MiB　剩 106 MiB
+
+── 安卓 ──
+  安卓 17　系统版本 1.0.0
+  boot_b（/dev/block/nvme0n1p12）64 MiB　ESP 上的安卓条目 4 条
+
+── OrangeFox ──
+  已安装：loader/entries/gk3boot-fox.conf
+    条目指向 /EFI/gk3boot/0.3.0/gk3boot.efi
+    fox/ramdisk.img 在（sha256 141870d3…）
+  gk3boot：EFI/gk3boot/0.3.0/gk3boot.efi 已就位，与仓库内嵌的 0.3.0 字节一致
+
+── ESP 上的 gk3boot 版本目录 ──
+  0.2.0-e5.g3d0cb032e81a       127710  74f683571293b2ed
+  0.3.0                        144499  279b2a5484c89b2b
+
+── 下一次启动 ──
+  OneShot = *-android-b.conf（只有下一次）
+
 === OrangeFox for gaokun3 ===
 
-  1) 安装 / 重新安装
+  1) 重新安装
   2) 卸载
-  3) 只看现状（不写任何东西）
   q) 退出
 ```
+
+菜单项跟着状态变：没装过是「安装」，装过是「重新安装」，没有安卓则直接标成
+「安装（不可用：没有检测到安卓系统）」。
 
 也可以直接用参数：
 
 ```
 deploy.cmd --install  装（会先列清单等你确认）
-deploy.cmd --status   只读，看现在装了什么、还剩多少空间
+deploy.cmd --status   只读，就打印上面那段状态，不写任何东西
 deploy.cmd --dry-run  演练，把条目内容打出来但不写 ESP
 deploy.cmd --remove   卸载
 deploy.cmd --boot     把「下一次」启动设为 OrangeFox（不重启）
@@ -290,8 +317,11 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
   「不存在」用临时改成 0.9.9 造，只跑到演练（没有真建目录）
 - adb 的自动识别在真机验过三种：PATH 里没有 adb 时能从默认位置找到；设 `ADB` 环境变量可直接指定；
   指到不存在的文件会明确报错
-- 「装之前检查安卓系统」只验了正例（本机四项全过）；「没装安卓 → 拒绝」这条在真机上造不出来，
+- 「先探状态再给菜单」在真机跑过：状态段把 adb 路径、root 身份、机型/槽位、ESP 容量、
+  安卓五项、已装未装、gk3boot 状态、版本目录、OneShot 全打出来，之后才出现菜单
+- 「装之前检查安卓系统」只验了正例（本机五项全过）；「没装安卓 → 拒绝」这条在真机上造不出来，
   只按代码路径确认
+- 「adb 拿不到 root → 报错退出」同样造不出来（本机 adb 一直是 root），只按代码路径确认
 
 **未验证（如实列出）**
 
@@ -313,6 +343,7 @@ release `v0.3.0` 的产物，144,499 字节，sha256：
 | 提示找不到 bash | 没装 Git for Windows | 装一个，默认选项即可 |
 | 提示找不到 adb | 没装 platform-tools，或装在脚本没搜到的位置 | 装一个，或设 `ADB` 环境变量直接指向 `adb.exe` |
 | 提示「这台机器没装安卓」 | 设备上没有安卓系统 | 先装安卓系统；本仓库不负责装系统 |
+| 提示「adb 拿不到 root」 | `adb shell` 不是 root | 先 `adb root`；不行就在设备上给 adb shell 授权 su |
 | 看不到设备 | 没允许 USB 调试 | 设备上点允许；`adb devices` 检查 |
 | 提示需要 root | `adb shell` 降成了 shell 用户 | 在设备上给 adb 授权 su |
 | 提示没有 ramdisk | 没下成品 | 按「先取成品」从 Releases 下载放回 `ramdisk/` |
